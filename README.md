@@ -82,7 +82,7 @@ By default, `rust-engine/build.rs` emits a multi-arch fatbin (`sm_80, sm_86, sm_
 
 ### Linux / WSL
 ```bash
-git clone <repo-url> yunagi && cd yunagi
+git clone https://github.com/raspy135/Yunagi.git && cd Yunagi
 ./install.sh                  # builds multi-arch sm_80..sm_120 fatbin -> ~/.local/bin/yunagi
 # Faster single-GPU native build:
 ./install.sh --native         # auto-detects local GPU compute capability via nvidia-smi
@@ -92,7 +92,7 @@ git clone <repo-url> yunagi && cd yunagi
 
 ### Windows (PowerShell)
 ```powershell
-git clone <repo-url> yunagi; cd yunagi
+git clone https://github.com/raspy135/Yunagi.git; cd Yunagi
 .\install.ps1                 # builds multi-arch fatbin -> %USERPROFILE%\.local\bin\yunagi.exe
 # Faster single-GPU native build:
 .\install.ps1 -Native
