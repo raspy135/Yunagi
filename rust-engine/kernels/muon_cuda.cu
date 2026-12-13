@@ -748,9 +748,11 @@ __global__ void k_batch_frob_sq_vec(const __nv_bfloat16* __restrict__ x, float* 
     }
 }
 
-__global__ void k_batch_frob_scale_vec(__nv_bfloat16* __restrict__ x, const float* __restrict__ norms, int64_t elems_per_mat) {
+__global__ void k_batch_frob_scale_vec(__nv_bfloat16* __restrict__ x, const float* __restrict__ norms,
+                                       int64_t elems_per_mat, float target_norm) {
     int b = blockIdx.y;
-    float inv = rsqrtf(norms[b] + 1e-14f);
+    float n2 = norms[b];
+    float inv = (n2 > 1e-12f) ? (target_norm * rsqrtf(n2 + 1e-14f)) : 0.0f;
     __nv_bfloat16* xb = x + (int64_t)b * elems_per_mat;
     int64_t n8 = elems_per_mat >> 3;
     uint4* x8 = reinterpret_cast<uint4*>(xb);
@@ -763,6 +765,55 @@ __global__ void k_batch_frob_scale_vec(__nv_bfloat16* __restrict__ x, const floa
             b2[j] = __floats2bfloat162_rn(f.x * inv, f.y * inv);
         }
         x8[i] = v;
+    }
+}
+
+// 1-pass fused MuonEq row equilibration + Polar Express 1/(1.01*||X||_F) normalization (0 B/p extra VRAM!):
+// Scales every non-zero row r of [batch, rows, cols] to norm 1/(1.01*sqrt(rows)) -> equal row norms AND ||X||_F <= 1/1.01!
+__global__ void k_muoneq_norm_bf16(__nv_bfloat16* __restrict__ x, int rows, int cols) {
+    int r = blockIdx.x;
+    int b = blockIdx.y;
+    __nv_bfloat16* row = x + ((int64_t)b * rows + r) * cols;
+    float ss = 0.0f;
+    int c8 = cols >> 3;
+    uint4* r8 = reinterpret_cast<uint4*>(row);
+    for (int i = threadIdx.x; i < c8; i += blockDim.x) {
+        uint4 v = r8[i];
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            ss += f.x * f.x + f.y * f.y;
+        }
+    }
+    for (int i = (c8 << 3) + threadIdx.x; i < cols; i += blockDim.x) {
+        float f = __bfloat162float(row[i]);
+        ss += f * f;
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) ss += __shfl_down_sync(0xffffffff, ss, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) sm[0] = (v > 1e-12f) ? (rsqrtf(v * (float)rows) * (1.0f / 1.01f)) : 0.0f;
+    }
+    __syncthreads();
+    float sc = sm[0];
+    for (int i = threadIdx.x; i < c8; i += blockDim.x) {
+        uint4 v = r8[i];
+        __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            b2[j] = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+        }
+        r8[i] = v;
+    }
+    for (int i = (c8 << 3) + threadIdx.x; i < cols; i += blockDim.x) {
+        row[i] = __float2bfloat16(__bfloat162float(row[i]) * sc);
     }
 }
 
@@ -868,7 +919,9 @@ __global__ void k_aol_scale_a(__nv_bfloat16* __restrict__ a, const float* __rest
     }
 }
 
-// Batched Quintic Newton-Schulz (supports standard Frobenius 5-step AND Turbo-Muon AOL 4-step when steps < 0 -> AOL w/ |steps|!)
+// Batched Quintic Orthogonalization:
+//   steps > 0: Polar Express (Amsel et al. 2025) + MuonEq row equilibration + Muon+ Frobenius snap to sqrt(min(r,c))!
+//   steps < 0: Turbo-Muon AOL 4-step with classic NS5 coefficients!
 extern "C" int tm_muon_ns5_bf16(
     __nv_bfloat16* u_inout, __nv_bfloat16* x_tmp, __nv_bfloat16* a_tmp, __nv_bfloat16* a2_tmp,
     int batch, int rows, int cols, int steps
@@ -881,6 +934,11 @@ extern "C" int tm_muon_ns5_bf16(
     int64_t mk = (int64_t)m * k;
     int64_t mm = (int64_t)m * m;
 
+    // MuonEq + Polar Express 1/(1.01*||X||_F) pre-conditioning on original [batch, rows, cols] orientation!
+    if (!use_aol) {
+        k_muoneq_norm_bf16<<<dim3(rows, batch), 256, 0, s_stream>>>(u_inout, rows, cols);
+    }
+
     __nv_bfloat16* cur = u_inout;
     __nv_bfloat16* nxt = x_tmp;
     if (tr) {
@@ -890,7 +948,10 @@ extern "C" int tm_muon_ns5_bf16(
         nxt = u_inout;
     }
 
-    const float ca = 3.4445f, cb = -4.7750f, cc = 2.0315f;
+    // Polar Express 5-step optimal polynomial coefficients (safety_factor=2e-2, cushion=2)
+    static const float PE_A[5] = {8.156554524902461f, 4.042929935166739f, 3.8916678022926607f, 3.285753657755655f, 2.3465413258596377f};
+    static const float PE_B[5] = {-22.48329292557795f, -2.808917465908714f, -2.772484153217685f, -2.3681294933425376f, -1.7097828382687081f};
+    static const float PE_C[5] = {15.878769915207462f, 0.5000178451051316f, 0.5060648178503393f, 0.46449024233003106f, 0.42323551169305323f};
     const float one = 1.0f, zero = 0.0f;
     int64_t tot_ab = (int64_t)batch * mm;
     int g_ab = (int)(((tot_ab >> 3) + 255) / 256);
@@ -913,19 +974,12 @@ extern "C" int tm_muon_ns5_bf16(
         k_aol_row_scales<<<dim3(m, batch), 256, 0, s_stream>>>(a_tmp, s_aol_scales, batch, m);
         k_aol_scale_x<<<dim3(m, batch), 256, 0, s_stream>>>(cur, s_aol_scales, m, k);
         k_aol_scale_a<<<dim3(m, batch), 256, 0, s_stream>>>(a_tmp, s_aol_scales, m);
-    } else {
-        if (batch > s_ns5_norms_cap) {
-            if (s_ns5_norms) cudaFree(s_ns5_norms);
-            cudaMalloc(&s_ns5_norms, (size_t)batch * sizeof(float));
-            s_ns5_norms_cap = batch;
-        }
-        cudaMemsetAsync(s_ns5_norms, 0, (size_t)batch * sizeof(float), s_stream);
-        int gx_f = (int)std::min<int64_t>(64, std::max<int64_t>(1, ((mk >> 3) + 255) / 256));
-        k_batch_frob_sq_vec<<<dim3(gx_f, batch), 256, 0, s_stream>>>(cur, s_ns5_norms, mk);
-        k_batch_frob_scale_vec<<<dim3(gx_f, batch), 256, 0, s_stream>>>(cur, s_ns5_norms, mk);
     }
 
     for (int s = 0; s < n_steps; ++s) {
+        float ca = use_aol ? 3.4445f : PE_A[s < 5 ? s : 4];
+        float cb = use_aol ? -4.7750f : PE_B[s < 5 ? s : 4];
+        float cc = use_aol ? 2.0315f : PE_C[s < 5 ? s : 4];
         cublasStatus_t st = CUBLAS_STATUS_SUCCESS;
         // Under Turbo-Muon AOL, s=0 already has A1 = X1 @ X1^T precomputed!
         if (!(use_aol && s == 0)) {
@@ -960,6 +1014,19 @@ extern "C" int tm_muon_ns5_bf16(
         std::swap(cur, nxt);
     }
 
+    // Muon+ Frobenius renormalization: snap ||U||_F = sqrt(min(rows, cols)) (exact semi-orthogonal norm!)
+    if (!use_aol) {
+        if (batch > s_ns5_norms_cap) {
+            if (s_ns5_norms) cudaFree(s_ns5_norms);
+            cudaMalloc(&s_ns5_norms, (size_t)batch * sizeof(float));
+            s_ns5_norms_cap = batch;
+        }
+        cudaMemsetAsync(s_ns5_norms, 0, (size_t)batch * sizeof(float), s_stream);
+        int gx_f = (int)std::min<int64_t>(64, std::max<int64_t>(1, ((mk >> 3) + 255) / 256));
+        k_batch_frob_sq_vec<<<dim3(gx_f, batch), 256, 0, s_stream>>>(cur, s_ns5_norms, mk);
+        k_batch_frob_scale_vec<<<dim3(gx_f, batch), 256, 0, s_stream>>>(cur, s_ns5_norms, mk, sqrtf((float)m));
+    }
+
     if (tr) {
         if (cur == u_inout) {
             cudaMemcpyAsync(x_tmp, u_inout, (size_t)batch * mk * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, s_stream);
@@ -973,13 +1040,173 @@ extern "C" int tm_muon_ns5_bf16(
     return 0;
 }
 
+// ============================================================================
+// NorMuon Factored Second-Moment Variance Reduction (~0.002-0.005 B/p!)
+// Preserves ||U||_F exactly while normalizing per-neuron/column update scales!
+// ============================================================================
+static float* s_normuon_pair = nullptr; // [2 * batch]: [v_norm_sq, v_norm_new_sq]
+static int s_normuon_pair_cap = 0;
+
+__global__ void k_normuon_row_pass1(
+    const __nv_bfloat16* __restrict__ u, float* __restrict__ v_state, float* __restrict__ norm_pair,
+    int rows, int cols, int v_stride, int v_off, float beta2
+) {
+    int r = blockIdx.x;
+    int b = blockIdx.y;
+    const __nv_bfloat16* row = u + ((int64_t)b * rows + r) * cols;
+    float ss = 0.0f;
+    int c8 = cols >> 3;
+    const uint4* r8 = reinterpret_cast<const uint4*>(row);
+    for (int i = threadIdx.x; i < c8; i += blockDim.x) {
+        uint4 v = r8[i];
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            ss += f.x * f.x + f.y * f.y;
+        }
+    }
+    for (int i = (c8 << 3) + threadIdx.x; i < cols; i += blockDim.x) {
+        float f = __bfloat162float(row[i]);
+        ss += f * f;
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) ss += __shfl_down_sync(0xffffffff, ss, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) {
+            float v_mean = v / (float)cols;
+            int64_t vi = (int64_t)b * v_stride + v_off + r;
+            float vs = beta2 * v_state[vi] + (1.0f - beta2) * v_mean;
+            v_state[vi] = vs;
+            float inv_vs = 1.0f / fmaxf(vs, 1e-10f);
+            atomicAdd(&norm_pair[2 * b], v_mean);
+            atomicAdd(&norm_pair[2 * b + 1], v_mean * inv_vs);
+        }
+    }
+}
+
+__global__ void k_normuon_row_pass2(
+    __nv_bfloat16* __restrict__ u, const float* __restrict__ v_state, const float* __restrict__ norm_pair,
+    int rows, int cols, int v_stride, int v_off
+) {
+    int r = blockIdx.x;
+    int b = blockIdx.y;
+    float vn = norm_pair[2 * b];
+    float vnew = norm_pair[2 * b + 1];
+    if (vn <= 1e-14f || vnew <= 1e-14f) return;
+    int64_t vi = (int64_t)b * v_stride + v_off + r;
+    float sc = rsqrtf(fmaxf(v_state[vi], 1e-10f)) * sqrtf(vn) * rsqrtf(vnew);
+    __nv_bfloat16* row = u + ((int64_t)b * rows + r) * cols;
+    int c8 = cols >> 3;
+    uint4* r8 = reinterpret_cast<uint4*>(row);
+    for (int i = threadIdx.x; i < c8; i += blockDim.x) {
+        uint4 v = r8[i];
+        __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            b2[j] = __floats2bfloat162_rn(f.x * sc, f.y * sc);
+        }
+        r8[i] = v;
+    }
+    for (int i = (c8 << 3) + threadIdx.x; i < cols; i += blockDim.x) {
+        row[i] = __float2bfloat16(__bfloat162float(row[i]) * sc);
+    }
+}
+
+// Coalesced 32x8 column-tiled NorMuon when cols > rows (100% coalesced HBM access!)
+__global__ void k_normuon_col_pass1(
+    const __nv_bfloat16* __restrict__ u, float* __restrict__ v_state, float* __restrict__ norm_pair,
+    int rows, int cols, int v_stride, float beta2
+) {
+    int c = blockIdx.x * 32 + threadIdx.x;
+    int b = blockIdx.y;
+    float ss = 0.0f;
+    if (c < cols) {
+        const __nv_bfloat16* base = u + (int64_t)b * rows * cols + c;
+        for (int r = threadIdx.y; r < rows; r += 8) {
+            float f = __bfloat162float(base[(int64_t)r * cols]);
+            ss += f * f;
+        }
+    }
+    __shared__ float sm[8][32];
+    sm[threadIdx.y][threadIdx.x] = ss;
+    __syncthreads();
+    if (threadIdx.y == 0 && c < cols) {
+        float sum = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) sum += sm[k][threadIdx.x];
+        float v_mean = sum / (float)rows;
+        int64_t vi = (int64_t)b * v_stride + c;
+        float vs = beta2 * v_state[vi] + (1.0f - beta2) * v_mean;
+        v_state[vi] = vs;
+        float inv_vs = 1.0f / fmaxf(vs, 1e-10f);
+        atomicAdd(&norm_pair[2 * b], v_mean);
+        atomicAdd(&norm_pair[2 * b + 1], v_mean * inv_vs);
+    }
+}
+
+__global__ void k_normuon_col_pass2(
+    __nv_bfloat16* __restrict__ u, const float* __restrict__ v_state, const float* __restrict__ norm_pair,
+    int rows, int cols, int v_stride
+) {
+    int c = blockIdx.x * 32 + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= cols) return;
+    float vn = norm_pair[2 * b];
+    float vnew = norm_pair[2 * b + 1];
+    if (vn <= 1e-14f || vnew <= 1e-14f) return;
+    int64_t vi = (int64_t)b * v_stride + c;
+    float sc = rsqrtf(fmaxf(v_state[vi], 1e-10f)) * sqrtf(vn) * rsqrtf(vnew);
+    __nv_bfloat16* base = u + (int64_t)b * rows * cols + c;
+    for (int r = threadIdx.y; r < rows; r += 8) {
+        int64_t idx = (int64_t)r * cols;
+        base[idx] = __float2bfloat16(__bfloat162float(base[idx]) * sc);
+    }
+}
+
+extern "C" void tm_normuon_bf16(
+    __nv_bfloat16* u_inout, float* v_state,
+    int batch, int rows, int cols, int red_row, int v_stride, int v_off, float beta2
+) {
+    int need = 2 * batch;
+    if (need > s_normuon_pair_cap) {
+        if (s_normuon_pair) cudaFree(s_normuon_pair);
+        cudaMalloc(&s_normuon_pair, (size_t)need * sizeof(float));
+        s_normuon_pair_cap = need;
+    }
+    cudaMemsetAsync(s_normuon_pair, 0, (size_t)need * sizeof(float), s_stream);
+    if (red_row) {
+        k_normuon_row_pass1<<<dim3(rows, batch), 256, 0, s_stream>>>(
+            u_inout, v_state, s_normuon_pair, rows, cols, v_stride, v_off, beta2
+        );
+        k_normuon_row_pass2<<<dim3(rows, batch), 256, 0, s_stream>>>(
+            u_inout, v_state, s_normuon_pair, rows, cols, v_stride, v_off
+        );
+    } else {
+        dim3 blk(32, 8), grd((cols + 31) / 32, batch);
+        k_normuon_col_pass1<<<grd, blk, 0, s_stream>>>(
+            u_inout, v_state, s_normuon_pair, rows, cols, v_stride, beta2
+        );
+        k_normuon_col_pass2<<<grd, blk, 0, s_stream>>>(
+            u_inout, v_state, s_normuon_pair, rows, cols, v_stride
+        );
+    }
+}
+
 __global__ void k_sr_apply_bf16(__nv_bfloat16* __restrict__ p, const __nv_bfloat16* __restrict__ u,
                                 int64_t n, float lr, float wd, float scale, uint32_t seed) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float w = __bfloat162float(p[i]);
         float uv = __bfloat162float(u[i]);
-        float wn = w - lr * (scale * uv + wd * w);
+        float decay = (uv * w >= 0.0f) ? (wd * w) : 0.0f; // Cautious weight decay
+        float wn = w - lr * (scale * uv + decay);
         p[i] = f32_to_bf16_sr(wn, seed, (uint32_t)i);
     }
 }
@@ -1004,7 +1231,8 @@ __global__ void k_fp8_expert_amax(
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < elems_per_exp; i += (int64_t)gridDim.x * blockDim.x) {
         float w = (float)w_fp8[base + i] * s_old;
         float uv = __bfloat162float(u[base + i]);
-        float wn = w - lr * (rms_scale * uv + wd * w);
+        float decay = (uv * w >= 0.0f) ? (wd * w) : 0.0f;
+        float wn = w - lr * (rms_scale * uv + decay);
         mx = fmaxf(mx, fabsf(wn));
     }
     for (int sh = 16; sh > 0; sh >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, sh));
@@ -1032,7 +1260,8 @@ __global__ void k_fp8_expert_apply_sr(
     for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < elems_per_exp; i += (int64_t)gridDim.x * blockDim.x) {
         float w = (float)w_fp8[base + i] * s_old;
         float uv = __bfloat162float(u[base + i]);
-        float wn = w - lr * (rms_scale * uv + wd * w);
+        float decay = (uv * w >= 0.0f) ? (wd * w) : 0.0f;
+        float wn = w - lr * (rms_scale * uv + decay);
         w_fp8[base + i] = f32_to_fp8_e4m3_sr(wn * inv_s, seed ^ (uint32_t)(e * 2654435761u), (uint32_t)i);
     }
 }
@@ -1112,7 +1341,8 @@ __global__ void k_dion_apply_bf16(
         int64_t ui = (int64_t)c * slice_elems + i;
         float w = __bfloat162float(p[pi]);
         float uv = __bfloat162float(u[ui]);
-        float wn = w - lr * (rms_scale * uv + wd_eff * w);
+        float decay = (uv * w >= 0.0f) ? (wd_eff * w) : 0.0f;
+        float wn = w - lr * (rms_scale * uv + decay);
         p[pi] = f32_to_bf16_sr(wn, seed ^ (uint32_t)(c * 2654435761u), (uint32_t)i);
     }
 }
@@ -1145,7 +1375,8 @@ __global__ void k_dion_fp8_slice_amax(
         int64_t i = idx - (int64_t)c * slice_elems;
         float w = (float)w_fp8[exp_w_base + (int64_t)c * chunk_elems + slice_off + i] * s_old;
         float uv = __bfloat162float(u[exp_u_base + idx]);
-        float wn = w - lr * (rms_scale * uv + wd_eff * w);
+        float decay = (uv * w >= 0.0f) ? (wd_eff * w) : 0.0f;
+        float wn = w - lr * (rms_scale * uv + decay);
         mx = fmaxf(mx, fabsf(wn));
     }
     for (int sh = 16; sh > 0; sh >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, sh));
@@ -1185,7 +1416,8 @@ __global__ void k_dion_fp8_apply_sr(
             int64_t wi = exp_w_base + (int64_t)c * chunk_elems + slice_off + i;
             float w = (float)w_fp8[wi] * s_old;
             float uv = __bfloat162float(u[exp_u_base + idx]);
-            float wn = w - lr * (rms_scale * uv + wd_eff * w);
+            float decay = (uv * w >= 0.0f) ? (wd_eff * w) : 0.0f;
+            float wn = w - lr * (rms_scale * uv + decay);
             w_fp8[wi] = f32_to_fp8_e4m3_sr(wn * inv_s, eseed, (uint32_t)(c * slice_elems + i));
         }
     } else {
@@ -1198,7 +1430,8 @@ __global__ void k_dion_fp8_apply_sr(
             float w = (float)w_fp8[wi] * s_old;
             if (r >= slice_off && r < slice_off + slice_elems) {
                 float uv = __bfloat162float(u[exp_u_base + (int64_t)c * slice_elems + (r - slice_off)]);
-                w = w - lr * (rms_scale * uv + wd_eff * w);
+                float decay = (uv * w >= 0.0f) ? (wd_eff * w) : 0.0f;
+                w = w - lr * (rms_scale * uv + decay);
             }
             w_fp8[wi] = f32_to_fp8_e4m3_sr(w * inv_s, eseed, (uint32_t)idx);
         }
@@ -1307,29 +1540,32 @@ extern "C" void tm_compact_adam_sr_bf16(
 __global__ void k_compact_adam_f32_grad(
     __nv_bfloat16* __restrict__ p, const float* __restrict__ g,
     __nv_bfloat16* __restrict__ m, __nv_bfloat16* __restrict__ v,
-    int64_t n, float lr, float wd, float inv_m, float inv_v, int lookahead, uint32_t seed, float grad_scale
+    int64_t n, float lr, float wd, float beta1, float beta2, float inv_m, float inv_v,
+    int lookahead, uint32_t seed, float grad_scale
 ) {
     int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float w = __bfloat162float(p[i]);
         float gv = g[i] * grad_scale;
-        float mv = 0.9f * __bfloat162float(m[i]) + 0.1f * gv;
-        float vv = 0.95f * __bfloat162float(v[i]) + 0.05f * gv * gv;
-        m[i] = __float2bfloat16(mv);
-        v[i] = __float2bfloat16(vv);
-        if (lookahead) mv = 0.9f * mv + 0.1f * gv;
-        float dir = mv * inv_m / (sqrtf(vv * inv_v) + 1e-8f);
-        float wn = w - lr * (dir + wd * w);
+        float mv = beta1 * __bfloat162float(m[i]) + (1.0f - beta1) * gv;
+        float vv = beta2 * __bfloat162float(v[i]) + (1.0f - beta2) * gv * gv;
+        // Philox SR on m & v ensures unbiased EMA even at beta2=0.995 in BF16 (0 B/p extra!)
+        m[i] = f32_to_bf16_sr(mv, seed ^ 0xA5A5A5A5u, (uint32_t)i);
+        v[i] = f32_to_bf16_sr(vv, seed ^ 0x5A5A5A5Au, (uint32_t)i);
+        if (lookahead) mv = beta1 * mv + (1.0f - beta1) * gv;
+        float dir = mv * inv_m / (sqrtf(fmaxf(vv * inv_v, 0.0f)) + 1e-10f);
+        float wn = w * (1.0f - lr * wd) - lr * dir;
         p[i] = f32_to_bf16_sr(wn, seed, (uint32_t)i);
     }
 }
 
 extern "C" void tm_compact_adam_f32_grad(
     __nv_bfloat16* p, const float* g, __nv_bfloat16* m, __nv_bfloat16* v,
-    int64_t n, float lr, float wd, float inv_m, float inv_v, int lookahead, uint32_t seed, float grad_scale
+    int64_t n, float lr, float wd, float beta1, float beta2, float inv_m, float inv_v,
+    int lookahead, uint32_t seed, float grad_scale
 ) {
     int gsz = (int)((n + 255) / 256);
-    k_compact_adam_f32_grad<<<gsz, 256, 0, s_stream>>>(p, g, m, v, n, lr, wd, inv_m, inv_v, lookahead, seed, grad_scale);
+    k_compact_adam_f32_grad<<<gsz, 256, 0, s_stream>>>(p, g, m, v, n, lr, wd, beta1, beta2, inv_m, inv_v, lookahead, seed, grad_scale);
 }
 
 // Sum-of-squares for Adam-group gradient clipping
@@ -1430,7 +1666,7 @@ __global__ void k_rmsnorm_fwd(const __nv_bfloat16* __restrict__ x, const __nv_bf
     if (wid == 0) {
         float v = (lane < 8) ? sm[lane] : 0.0f;
         for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
-        if (lane == 0) sm[0] = rsqrtf(v / (float)d + 1e-6f);
+        if (lane == 0) sm[0] = rsqrtf(v / (float)d + 1e-12f);
     }
     __syncthreads();
     float inv = sm[0];
@@ -1554,8 +1790,8 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
             q_ss += __shfl_xor_sync(0xffffffff, q_ss, sh);
             k_ss += __shfl_xor_sync(0xffffffff, k_ss, sh);
         }
-        q_inv = rsqrtf(q_ss / (float)HD + 1e-6f);
-        k_inv = rsqrtf(k_ss / (float)HD + 1e-6f);
+        q_inv = rsqrtf(q_ss / (float)HD + 1e-12f);
+        k_inv = rsqrtf(k_ss / (float)HD + 1e-12f);
         if (lane == 0) {
             q_inv_rms[idx_bht] = q_inv;
             k_inv_rms[idx_bht] = k_inv;
@@ -2566,18 +2802,378 @@ extern "C" void tm_swiglu_bwd(const __nv_bfloat16* dz, const __nv_bfloat16* gu, 
     k_swiglu_bwd<<<dim3((d_ff + 255) / 256, n), 256, 0, s_stream>>>(dz, gu, dgu, n, d_ff);
 }
 
+// ============================================================================
+// 4B. 0 B/p SOTA Arch Kernels: ReLU^2, Post-Embed RMSNorm, Smear, Resid/x0, Backout
+// ============================================================================
+__global__ void k_relu2_fwd(const __nv_bfloat16* __restrict__ u, __nv_bfloat16* __restrict__ z, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t n8 = n >> 3;
+    if (i < n8) {
+        uint4 v = reinterpret_cast<const uint4*>(u)[i];
+        __nv_bfloat162* b2 = reinterpret_cast<__nv_bfloat162*>(&v);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            float x = fmaxf(f.x, 0.0f), y = fmaxf(f.y, 0.0f);
+            b2[j] = __floats2bfloat162_rn(x * x, y * y);
+        }
+        reinterpret_cast<uint4*>(z)[i] = v;
+    } else {
+        int64_t idx = (n8 << 3) + (i - n8);
+        if (idx < n) {
+            float x = fmaxf(__bfloat162float(u[idx]), 0.0f);
+            z[idx] = __float2bfloat16(x * x);
+        }
+    }
+}
+
+__global__ void k_relu2_bwd(const __nv_bfloat16* __restrict__ dz, const __nv_bfloat16* __restrict__ u,
+                            __nv_bfloat16* __restrict__ du, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t n8 = n >> 3;
+    if (i < n8) {
+        uint4 vu = reinterpret_cast<const uint4*>(u)[i];
+        uint4 vd = reinterpret_cast<const uint4*>(dz)[i];
+        const __nv_bfloat162* bu = reinterpret_cast<const __nv_bfloat162*>(&vu);
+        const __nv_bfloat162* bd = reinterpret_cast<const __nv_bfloat162*>(&vd);
+        uint4 vo;
+        __nv_bfloat162* bo = reinterpret_cast<__nv_bfloat162*>(&vo);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 fu = __bfloat1622float2(bu[j]);
+            float2 fd = __bfloat1622float2(bd[j]);
+            float gx = (fu.x > 0.0f) ? (2.0f * fu.x * fd.x) : 0.0f;
+            float gy = (fu.y > 0.0f) ? (2.0f * fu.y * fd.y) : 0.0f;
+            bo[j] = __floats2bfloat162_rn(gx, gy);
+        }
+        reinterpret_cast<uint4*>(du)[i] = vo;
+    } else {
+        int64_t idx = (n8 << 3) + (i - n8);
+        if (idx < n) {
+            float fv = __bfloat162float(u[idx]);
+            du[idx] = __float2bfloat16((fv > 0.0f) ? (2.0f * fv * __bfloat162float(dz[idx])) : 0.0f);
+        }
+    }
+}
+
+extern "C" void tm_relu2_fwd(const __nv_bfloat16* u, __nv_bfloat16* z, int64_t n) {
+    int g = (int)(((n >> 3) + 255) / 256) + 1;
+    k_relu2_fwd<<<g, 256, 0, s_stream>>>(u, z, n);
+}
+
+extern "C" void tm_relu2_bwd(const __nv_bfloat16* dz, const __nv_bfloat16* u, __nv_bfloat16* du, int64_t n) {
+    int g = (int)(((n >> 3) + 255) / 256) + 1;
+    k_relu2_bwd<<<g, 256, 0, s_stream>>>(dz, u, du, n);
+}
+
+// Parameter-free RMSNorm (post-embed norm)
+__global__ void k_rmsnorm_noparam_fwd(const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y,
+                                      float* __restrict__ inv_rms_out, int n, int d) {
+    int row = blockIdx.x;
+    const __nv_bfloat16* xr = x + (int64_t)row * d;
+    __nv_bfloat16* yr = y + (int64_t)row * d;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) { float v = __bfloat162float(xr[i]); ss += v * v; }
+    for (int sh = 16; sh > 0; sh >>= 1) ss += __shfl_down_sync(0xffffffff, ss, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = ss;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) sm[0] = rsqrtf(v / (float)d + 1e-12f);
+    }
+    __syncthreads();
+    float inv = sm[0];
+    if (threadIdx.x == 0 && inv_rms_out) inv_rms_out[row] = inv;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) yr[i] = __float2bfloat16(__bfloat162float(xr[i]) * inv);
+}
+
+__global__ void k_rmsnorm_noparam_bwd(const __nv_bfloat16* __restrict__ dy, const __nv_bfloat16* __restrict__ x,
+                                      const float* __restrict__ inv_rms, __nv_bfloat16* __restrict__ dx_out, int n, int d) {
+    int row = blockIdx.x;
+    const __nv_bfloat16* dyr = dy + (int64_t)row * d;
+    const __nv_bfloat16* xr  = x  + (int64_t)row * d;
+    __nv_bfloat16* dxr       = dx_out + (int64_t)row * d;
+    float inv = inv_rms[row];
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) dot += __bfloat162float(dyr[i]) * __bfloat162float(xr[i]);
+    for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_down_sync(0xffffffff, dot, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = dot;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) sm[0] = v * (inv * inv / (float)d);
+    }
+    __syncthreads();
+    float c = sm[0];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        dxr[i] = __float2bfloat16(inv * (__bfloat162float(dyr[i]) - __bfloat162float(xr[i]) * c));
+    }
+}
+
+extern "C" void tm_rmsnorm_noparam_fwd(const __nv_bfloat16* x, __nv_bfloat16* y, float* inv_rms, int n, int d) {
+    k_rmsnorm_noparam_fwd<<<n, 256, 0, s_stream>>>(x, y, inv_rms, n, d);
+}
+
+extern "C" void tm_rmsnorm_noparam_bwd(const __nv_bfloat16* dy, const __nv_bfloat16* x, const float* inv_rms,
+                                       __nv_bfloat16* dx_out, int n, int d) {
+    k_rmsnorm_noparam_bwd<<<n, 256, 0, s_stream>>>(dy, x, inv_rms, dx_out, n, d);
+}
+
+// Smear gate (1-token bigram shortcut, 25 floats = 100 bytes total!)
+// x_out[b, t] = x_in[b, t] + (t > 0 ? lam * sigmoid(dot(w[0..24], x_in[b, t, 0..24])) * x_in[b, t-1] : 0)
+__global__ void k_smear_fwd(
+    const __nv_bfloat16* __restrict__ x_in, const __nv_bfloat16* __restrict__ w24, const __nv_bfloat16* __restrict__ lam_p,
+    __nv_bfloat16* __restrict__ x_out, float* __restrict__ gate_sig, int B, int T, int D
+) {
+    int bt = blockIdx.x;
+    int t = bt % T;
+    const __nv_bfloat16* cur = x_in + (int64_t)bt * D;
+    __nv_bfloat16* out = x_out + (int64_t)bt * D;
+    if (t == 0) {
+        if (threadIdx.x == 0) gate_sig[bt] = 0.0f;
+        for (int i = threadIdx.x; i < D; i += blockDim.x) out[i] = cur[i];
+        return;
+    }
+    __shared__ float s_g;
+    if (threadIdx.x == 0) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < 24; ++c) dot += __bfloat162float(w24[c]) * __bfloat162float(cur[c]);
+        float sig = 1.0f / (1.0f + expf(-dot));
+        gate_sig[bt] = sig;
+        s_g = __bfloat162float(*lam_p) * sig;
+    }
+    __syncthreads();
+    float g = s_g;
+    const __nv_bfloat16* prev = x_in + (int64_t)(bt - 1) * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        out[i] = __float2bfloat16(__bfloat162float(cur[i]) + g * __bfloat162float(prev[i]));
+    }
+}
+
+__global__ void k_smear_bwd_pass1(
+    const __nv_bfloat16* __restrict__ dx_out, const __nv_bfloat16* __restrict__ x_in,
+    const __nv_bfloat16* __restrict__ lam_p, const float* __restrict__ gate_sig,
+    float* __restrict__ d_gate_pre, float* __restrict__ d_w24, float* __restrict__ d_lam,
+    int B, int T, int D
+) {
+    int bt = blockIdx.x;
+    int t = bt % T;
+    if (t == 0) {
+        if (threadIdx.x == 0) d_gate_pre[bt] = 0.0f;
+        return;
+    }
+    const __nv_bfloat16* dxr  = dx_out + (int64_t)bt * D;
+    const __nv_bfloat16* prev = x_in   + (int64_t)(bt - 1) * D;
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) dot += __bfloat162float(dxr[i]) * __bfloat162float(prev[i]);
+    for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_down_sync(0xffffffff, dot, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = dot;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) {
+            float sig = gate_sig[bt];
+            float lam = __bfloat162float(*lam_p);
+            atomicAdd(d_lam, v * sig);
+            float dpre = v * lam * sig * (1.0f - sig);
+            d_gate_pre[bt] = dpre;
+            sm[0] = dpre;
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 24) {
+        float dpre = sm[0];
+        const __nv_bfloat16* cur = x_in + (int64_t)bt * D;
+        atomicAdd(&d_w24[threadIdx.x], dpre * __bfloat162float(cur[threadIdx.x]));
+    }
+}
+
+__global__ void k_smear_bwd_pass2(
+    const __nv_bfloat16* __restrict__ dx_out, const __nv_bfloat16* __restrict__ w24,
+    const __nv_bfloat16* __restrict__ lam_p, const float* __restrict__ gate_sig,
+    const float* __restrict__ d_gate_pre, __nv_bfloat16* __restrict__ dx_in,
+    int B, int T, int D
+) {
+    int bt = blockIdx.x;
+    int t = bt % T;
+    const __nv_bfloat16* dx_cur = dx_out + (int64_t)bt * D;
+    __nv_bfloat16* dst = dx_in + (int64_t)bt * D;
+    float g_next = (t + 1 < T) ? (__bfloat162float(*lam_p) * gate_sig[bt + 1]) : 0.0f;
+    const __nv_bfloat16* dx_nxt = (t + 1 < T) ? (dx_out + (int64_t)(bt + 1) * D) : nullptr;
+    float dpre = (t > 0) ? d_gate_pre[bt] : 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float v = __bfloat162float(dx_cur[i]);
+        if (dx_nxt) v += g_next * __bfloat162float(dx_nxt[i]);
+        if (i < 24 && t > 0) v += dpre * __bfloat162float(w24[i]);
+        dst[i] = __float2bfloat16(v);
+    }
+}
+
+extern "C" void tm_smear_fwd(
+    const __nv_bfloat16* x_in, const __nv_bfloat16* w24, const __nv_bfloat16* lam_p,
+    __nv_bfloat16* x_out, float* gate_sig, int B, int T, int D
+) {
+    k_smear_fwd<<<B * T, 256, 0, s_stream>>>(x_in, w24, lam_p, x_out, gate_sig, B, T, D);
+}
+
+extern "C" void tm_smear_bwd(
+    const __nv_bfloat16* dx_out, const __nv_bfloat16* x_in, const __nv_bfloat16* w24,
+    const __nv_bfloat16* lam_p, const float* gate_sig, float* d_gate_pre,
+    __nv_bfloat16* dx_in, float* d_w24, float* d_lam, int B, int T, int D
+) {
+    k_smear_bwd_pass1<<<B * T, 256, 0, s_stream>>>(dx_out, x_in, lam_p, gate_sig, d_gate_pre, d_w24, d_lam, B, T, D);
+    k_smear_bwd_pass2<<<B * T, 256, 0, s_stream>>>(dx_out, w24, lam_p, gate_sig, d_gate_pre, dx_in, B, T, D);
+}
+
+// Per-layer resid_lambda * x + x0_lambda * x0 (0 extra per-layer activation memory via exact algebraic recovery!)
+__global__ void k_resid_x0_fwd(
+    const __nv_bfloat16* __restrict__ x_in, const __nv_bfloat16* __restrict__ x0,
+    __nv_bfloat16* __restrict__ x_out, const __nv_bfloat16* __restrict__ rl_p, const __nv_bfloat16* __restrict__ xl_p,
+    int64_t n
+) {
+    float rl = fmaxf(__bfloat162float(*rl_p), 0.1f);
+    float xl = __bfloat162float(*xl_p);
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x_out[i] = __float2bfloat16(rl * __bfloat162float(x_in[i]) + xl * __bfloat162float(x0[i]));
+    }
+}
+
+__global__ void k_resid_x0_bwd(
+    __nv_bfloat16* __restrict__ dx_inout, const __nv_bfloat16* __restrict__ x_mixed,
+    const __nv_bfloat16* __restrict__ x0, float* __restrict__ dx0_acc,
+    const __nv_bfloat16* __restrict__ rl_p, const __nv_bfloat16* __restrict__ xl_p,
+    float* __restrict__ d_rl, float* __restrict__ d_xl, int64_t n
+) {
+    float rl = fmaxf(__bfloat162float(*rl_p), 0.1f);
+    float inv_rl = 1.0f / rl;
+    float xl = __bfloat162float(*xl_p);
+    float sr = 0.0f, sx = 0.0f;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float g = __bfloat162float(dx_inout[i]);
+        float x0v = __bfloat162float(x0[i]);
+        float xprev = (__bfloat162float(x_mixed[i]) - xl * x0v) * inv_rl;
+        sr += g * xprev;
+        sx += g * x0v;
+        dx_inout[i] = __float2bfloat16(rl * g);
+        dx0_acc[i] += xl * g;
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        sr += __shfl_down_sync(0xffffffff, sr, sh);
+        sx += __shfl_down_sync(0xffffffff, sx, sh);
+    }
+    __shared__ float smr[8], smx[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { smr[wid] = sr; smx[wid] = sx; }
+    __syncthreads();
+    if (wid == 0) {
+        float vr = (lane < 8) ? smr[lane] : 0.0f;
+        float vx = (lane < 8) ? smx[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) {
+            vr += __shfl_down_sync(0xffffffff, vr, sh);
+            vx += __shfl_down_sync(0xffffffff, vx, sh);
+        }
+        if (lane == 0) {
+            atomicAdd(d_rl, vr);
+            atomicAdd(d_xl, vx);
+        }
+    }
+}
+
+extern "C" void tm_resid_x0_fwd(
+    const __nv_bfloat16* x_in, const __nv_bfloat16* x0, __nv_bfloat16* x_out,
+    const __nv_bfloat16* rl_p, const __nv_bfloat16* xl_p, int64_t n
+) {
+    k_resid_x0_fwd<<<(int)((n + 255) / 256), 256, 0, s_stream>>>(x_in, x0, x_out, rl_p, xl_p, n);
+}
+
+extern "C" void tm_resid_x0_bwd(
+    __nv_bfloat16* dx_inout, const __nv_bfloat16* x_mixed, const __nv_bfloat16* x0, float* dx0_acc,
+    const __nv_bfloat16* rl_p, const __nv_bfloat16* xl_p, float* d_rl, float* d_xl, int64_t n
+) {
+    int g = (int)std::min<int64_t>(256, std::max<int64_t>(1, (n + 255) / 256));
+    k_resid_x0_bwd<<<g, 256, 0, s_stream>>>(dx_inout, x_mixed, x0, dx0_acc, rl_p, xl_p, d_rl, d_xl, n);
+}
+
+// Backout: x_cur -= bl * x_backout; backward: d_bl -= dot(dx, x_backout), dx_backout = -bl * dx
+__global__ void k_backout_fwd(
+    __nv_bfloat16* __restrict__ x_cur, const __nv_bfloat16* __restrict__ x_bo,
+    const __nv_bfloat16* __restrict__ bl_p, int64_t n
+) {
+    float bl = __bfloat162float(*bl_p);
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x_cur[i] = __float2bfloat16(__bfloat162float(x_cur[i]) - bl * __bfloat162float(x_bo[i]));
+}
+
+__global__ void k_backout_bwd(
+    const __nv_bfloat16* __restrict__ dx, const __nv_bfloat16* __restrict__ x_bo,
+    const __nv_bfloat16* __restrict__ bl_p, __nv_bfloat16* __restrict__ dx_bo, float* __restrict__ d_bl, int64_t n
+) {
+    float bl = __bfloat162float(*bl_p);
+    float s = 0.0f;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float g = __bfloat162float(dx[i]);
+        s -= g * __bfloat162float(x_bo[i]);
+        dx_bo[i] = __float2bfloat16(-bl * g);
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) s += __shfl_down_sync(0xffffffff, s, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = s;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < 8) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) atomicAdd(d_bl, v);
+    }
+}
+
+__global__ void k_add_f32_to_bf16(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, int64_t n) {
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2bfloat16(__bfloat162float(dst[i]) + src[i]);
+}
+
+extern "C" void tm_backout_fwd(__nv_bfloat16* x_cur, const __nv_bfloat16* x_bo, const __nv_bfloat16* bl_p, int64_t n) {
+    k_backout_fwd<<<(int)((n + 255) / 256), 256, 0, s_stream>>>(x_cur, x_bo, bl_p, n);
+}
+
+extern "C" void tm_backout_bwd(
+    const __nv_bfloat16* dx, const __nv_bfloat16* x_bo, const __nv_bfloat16* bl_p,
+    __nv_bfloat16* dx_bo, float* d_bl, int64_t n
+) {
+    int g = (int)std::min<int64_t>(256, std::max<int64_t>(1, (n + 255) / 256));
+    k_backout_bwd<<<g, 256, 0, s_stream>>>(dx, x_bo, bl_p, dx_bo, d_bl, n);
+}
+
+extern "C" void tm_add_f32_to_bf16(__nv_bfloat16* dst, const float* src, int64_t n) {
+    k_add_f32_to_bf16<<<(int)((n + 255) / 256), 256, 0, s_stream>>>(dst, src, n);
+}
+
 // Softmax + Cross-Entropy in-place on chunk logits[N_chunk, V] (BF16) -> overwrites with dlogits * inv_total_n!
+// Supports optional logit softcap (softcap > 0 -> softcap * tanh(raw / softcap)) with exact sech^2 backward!
 __global__ void k_ce_chunk_inplace(
     __nv_bfloat16* __restrict__ logits, const __nv_bfloat16* __restrict__ bias,
     const int32_t* __restrict__ targets, float* __restrict__ dbias_acc,
-    float* __restrict__ loss_sum, int n_chunk, int V, float inv_scale, int do_bwd
+    float* __restrict__ loss_sum, int n_chunk, int V, float inv_scale, float softcap, int do_bwd
 ) {
     int row = blockIdx.x;
     __nv_bfloat16* lr = logits + (int64_t)row * V;
     int tgt = targets[row];
+    float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     float mx = -1e30f;
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
-        float v = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+        float raw = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+        float v = (softcap > 0.0f) ? (softcap * tanhf(raw * inv_sc)) : raw;
         mx = fmaxf(mx, v);
     }
     for (int sh = 16; sh > 0; sh >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffff, mx, sh));
@@ -2595,7 +3191,8 @@ __global__ void k_ce_chunk_inplace(
 
     float esum = 0.0f;
     for (int i = threadIdx.x; i < V; i += blockDim.x) {
-        float v = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+        float raw = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+        float v = (softcap > 0.0f) ? (softcap * tanhf(raw * inv_sc)) : raw;
         esum += expf(v - rmax);
     }
     for (int sh = 16; sh > 0; sh >>= 1) esum += __shfl_down_sync(0xffffffff, esum, sh);
@@ -2609,14 +3206,18 @@ __global__ void k_ce_chunk_inplace(
     __syncthreads();
     float inv_e = 1.0f / fmaxf(sm[0], 1e-12f);
     if (threadIdx.x == 0) {
-        float vt = __bfloat162float(lr[tgt]) + (bias ? __bfloat162float(bias[tgt]) : 0.0f);
+        float raw_t = __bfloat162float(lr[tgt]) + (bias ? __bfloat162float(bias[tgt]) : 0.0f);
+        float vt = (softcap > 0.0f) ? (softcap * tanhf(raw_t * inv_sc)) : raw_t;
         atomicAdd(loss_sum, logf(fmaxf(sm[0], 1e-12f)) - (vt - rmax));
     }
     if (do_bwd) {
         for (int i = threadIdx.x; i < V; i += blockDim.x) {
-            float v = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
-            float p = expf(v - rmax) * inv_e - ((i == tgt) ? 1.0f : 0.0f);
-            lr[i] = __float2bfloat16(p * inv_scale);
+            float raw = __bfloat162float(lr[i]) + (bias ? __bfloat162float(bias[i]) : 0.0f);
+            float th = (softcap > 0.0f) ? tanhf(raw * inv_sc) : 0.0f;
+            float v  = (softcap > 0.0f) ? (softcap * th) : raw;
+            float p  = expf(v - rmax) * inv_e - ((i == tgt) ? 1.0f : 0.0f);
+            float dt = (softcap > 0.0f) ? (1.0f - th * th) : 1.0f;
+            lr[i] = __float2bfloat16(p * inv_scale * dt);
         }
     }
 }
@@ -2631,9 +3232,9 @@ __global__ void k_col_sum_bf16_to_f32(const __nv_bfloat16* __restrict__ mat, flo
 
 extern "C" void tm_ce_chunk_inplace(
     __nv_bfloat16* logits, const __nv_bfloat16* bias, const int32_t* targets,
-    float* dbias_acc, float* loss_sum, int n_chunk, int V, float inv_scale, int do_bwd
+    float* dbias_acc, float* loss_sum, int n_chunk, int V, float inv_scale, float softcap, int do_bwd
 ) {
-    k_ce_chunk_inplace<<<n_chunk, 256, 0, s_stream>>>(logits, bias, targets, nullptr, loss_sum, n_chunk, V, inv_scale, do_bwd);
+    k_ce_chunk_inplace<<<n_chunk, 256, 0, s_stream>>>(logits, bias, targets, nullptr, loss_sum, n_chunk, V, inv_scale, softcap, do_bwd);
     if (do_bwd && dbias_acc) {
         k_col_sum_bf16_to_f32<<<(V + 255) / 256, 256, 0, s_stream>>>(logits, dbias_acc, n_chunk, V);
     }

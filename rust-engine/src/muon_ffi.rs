@@ -66,6 +66,10 @@ extern "C" {
         u_inout: *mut Bf16, x_tmp: *mut Bf16, a_tmp: *mut Bf16, a2_tmp: *mut Bf16,
         batch: i32, rows: i32, cols: i32, steps: i32,
     ) -> i32;
+    pub fn tm_normuon_bf16(
+        u_inout: *mut Bf16, v_state: *mut f32,
+        batch: i32, rows: i32, cols: i32, red_row: i32, v_stride: i32, v_off: i32, beta2: f32,
+    );
     pub fn tm_sr_apply_bf16(
         p: *mut Bf16, u: *const Bf16, n: i64, lr: f32, wd: f32, scale: f32, seed: u32,
     );
@@ -98,7 +102,8 @@ extern "C" {
     );
     pub fn tm_compact_adam_f32_grad(
         p: *mut Bf16, g: *const f32, m: *mut Bf16, v: *mut Bf16,
-        n: i64, lr: f32, wd: f32, inv_m: f32, inv_v: f32, lookahead: i32, seed: u32, grad_scale: f32,
+        n: i64, lr: f32, wd: f32, beta1: f32, beta2: f32, inv_m: f32, inv_v: f32,
+        lookahead: i32, seed: u32, grad_scale: f32,
     );
     pub fn tm_sum_sq_bf16(x: *const Bf16, n: i64, acc: *mut f32);
     pub fn tm_sum_sq_f32(x: *const f32, n: i64, acc: *mut f32);
@@ -138,9 +143,36 @@ extern "C" {
     );
     pub fn tm_swiglu_fwd(gu: *const Bf16, z: *mut Bf16, n: i32, d_ff: i32);
     pub fn tm_swiglu_bwd(dz: *const Bf16, gu: *const Bf16, dgu: *mut Bf16, n: i32, d_ff: i32);
+    pub fn tm_relu2_fwd(u: *const Bf16, z: *mut Bf16, n: i64);
+    pub fn tm_relu2_bwd(dz: *const Bf16, u: *const Bf16, du: *mut Bf16, n: i64);
+    pub fn tm_rmsnorm_noparam_fwd(x: *const Bf16, y: *mut Bf16, inv_rms: *mut f32, n: i32, d: i32);
+    pub fn tm_rmsnorm_noparam_bwd(dy: *const Bf16, x: *const Bf16, inv_rms: *const f32, dx_out: *mut Bf16, n: i32, d: i32);
+    pub fn tm_smear_fwd(
+        x_in: *const Bf16, w24: *const Bf16, lam_p: *const Bf16,
+        x_out: *mut Bf16, gate_sig: *mut f32, b: i32, t: i32, d: i32,
+    );
+    pub fn tm_smear_bwd(
+        dx_out: *const Bf16, x_in: *const Bf16, w24: *const Bf16, lam_p: *const Bf16,
+        gate_sig: *const f32, d_gate_pre: *mut f32,
+        dx_in: *mut Bf16, d_w24: *mut f32, d_lam: *mut f32, b: i32, t: i32, d: i32,
+    );
+    pub fn tm_resid_x0_fwd(
+        x_in: *const Bf16, x0: *const Bf16, x_out: *mut Bf16,
+        rl_p: *const Bf16, xl_p: *const Bf16, n: i64,
+    );
+    pub fn tm_resid_x0_bwd(
+        dx_inout: *mut Bf16, x_mixed: *const Bf16, x0: *const Bf16, dx0_acc: *mut f32,
+        rl_p: *const Bf16, xl_p: *const Bf16, d_rl: *mut f32, d_xl: *mut f32, n: i64,
+    );
+    pub fn tm_backout_fwd(x_cur: *mut Bf16, x_bo: *const Bf16, bl_p: *const Bf16, n: i64);
+    pub fn tm_backout_bwd(
+        dx: *const Bf16, x_bo: *const Bf16, bl_p: *const Bf16,
+        dx_bo: *mut Bf16, d_bl: *mut f32, n: i64,
+    );
+    pub fn tm_add_f32_to_bf16(dst: *mut Bf16, src: *const f32, n: i64);
     pub fn tm_ce_chunk_inplace(
         logits: *mut Bf16, bias: *const Bf16, targets: *const i32,
-        dbias_acc: *mut f32, loss_sum: *mut f32, n_chunk: i32, v: i32, inv_scale: f32, do_bwd: i32,
+        dbias_acc: *mut f32, loss_sum: *mut f32, n_chunk: i32, v: i32, inv_scale: f32, softcap: f32, do_bwd: i32,
     );
 
     pub fn tm_quant_bf16_to_fp8(
