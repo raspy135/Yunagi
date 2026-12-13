@@ -73,6 +73,20 @@ extern "C" {
         w_fp8_u8: *mut u8, w_scales: *mut f32, u: *const Bf16, tmp_amax: *mut f32,
         n_experts: i32, elems_per_exp: i64, lr: f32, wd: f32, rms_scale: f32, seed: u32,
     );
+    pub fn tm_muon_dion_dequant_decay(
+        m_q: *const i8, m_s: *mut Bf16, out: *mut Bf16,
+        n_chunks: i32, chunk_elems: i64, slice_off: i64, slice_elems: i64, beta: f32,
+    );
+    pub fn tm_dion_apply_bf16(
+        p: *mut Bf16, u: *const Bf16,
+        n_chunks: i32, chunk_elems: i64, slice_off: i64, slice_elems: i64,
+        lr: f32, wd_eff: f32, rms_scale: f32, seed: u32,
+    );
+    pub fn tm_dion_apply_fp8_experts(
+        w_fp8_u8: *mut u8, w_scales: *mut f32, u: *const Bf16, tmp_amax: *mut f32,
+        n_experts: i32, ch_pe: i32, chunk_elems: i64, slice_off: i64, slice_elems: i64,
+        lr: f32, wd_eff: f32, rms_scale: f32, seed: u32,
+    );
     pub fn tm_init_fp8_experts_from_bf16(
         src_bf16: *const Bf16, dst_fp8_u8: *mut u8, dst_scales: *mut f32, tmp_amax: *mut f32,
         n_experts: i32, elems_per_exp: i64,
@@ -144,6 +158,7 @@ extern "C" {
         b_fp8_u8: *const u8, b_scale_ptr: *const f32,
         c_bf16: *mut Bf16,
     ) -> i32;
+    pub fn tm_transpose_fp8_experts(src_u8: *const u8, dst_u8: *mut u8, e: i32, rows: i32, cols: i32);
     pub fn tm_moe_fp8_fwd_group(
         e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
         x_fp8_u8: *const u8, x_scale_ptr: *const f32,
@@ -154,7 +169,7 @@ extern "C" {
         e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
         dy_fp8_u8: *const u8, dy_scale_ptr: *const f32,
         x_fp8_u8: *const u8, x_scale_ptr: *const f32,
-        w_fp8_u8: *const u8, w_scales: *const f32,
+        w_fp8_u8: *const u8, w_t_fp8_u8: *const u8, w_scales: *const f32,
         dx_bf16: *mut Bf16,
         m_q_all: *mut i8, m_s_all: *mut Bf16,
         beta_m: f32, is_first: i32, use_sr: i32, seed_base: u32,
