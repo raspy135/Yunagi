@@ -2,9 +2,9 @@
 
 **An experimental, memory-efficient LLM pretraining engine for consumer GPUs.**
 
-Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine with zero Python/PyTorch runtime dependencies and zero `torch.compile` startup overhead. It is built around **Zero-`G` blockwise `int8` Muon** (`3.02 B/p` dense BF16, `2.02 B/p` native FP8-SR MoE experts), **Blackwell `sm_120` NVFP4 MoE experts** (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`), unbiased Philox stochastic rounding, PTX `mma.sync` FlashAttention-2, and a zero-byte-overhead Transformer architecture combining techniques adapted from [`karpathy/nanochat`](https://github.com/karpathy/nanochat) and `modded-nanogpt`.
+Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine with zero Python/PyTorch runtime dependencies and zero `torch.compile` startup overhead. It is built around **Zero-`G` blockwise `int8` Muon** (`3.02 B/p` dense BF16, `2.02 B/p` native FP8-SR MoE experts), **Blackwell `sm_120` NVFP4 MoE experts** (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`), **Qwen4 / DeepSeek-style Engram conditional memory** (configurable **Host DRAM** or **GPU VRAM**, `4.13 B/p` BF16-SR Row-Adam), unbiased Philox stochastic rounding, PTX `mma.sync` FlashAttention-2, and a zero-byte-overhead Transformer architecture combining techniques adapted from [`karpathy/nanochat`](https://github.com/karpathy/nanochat) and `modded-nanogpt`.
 
-> **Status:** Research / experimental. Core kernels are verified by 9 built-in CUDA self-tests (`yunagi --self-test`), and 40M-token FineWeb-Edu (dense + NVFP4 MoE), 1.0B-token endurance, and 10.2B-MoE VRAM benchmarks are hardware-measured below. Large-horizon (`200M+` tokens) and multi-billion-parameter convergence scaling are still under active investigation.
+> **Status:** Research / experimental. Core kernels are verified by 13 built-in CUDA self-tests (`yunagi --self-test`), including SFT masked Cross-Entropy and zero-tax full-state `TSK2` resume. 40M-token FineWeb-Edu (dense, DRAM Engram, NVFP4 MoE), 1.0B–1.2B-token endurance, and 10.2B–19.0B MoE+Engram VRAM benchmarks are hardware-measured below. Large-horizon multi-billion-parameter convergence scaling is still under active investigation.
 
 ---
 
@@ -12,11 +12,14 @@ Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine w
 
 ### 1. Matched 40.0M-Token FineWeb-Edu (`135M` active, `T=512`, `32K` batch, single RTX PRO 6000 Blackwell)
 
+![Matched 40.0M-Token FineWeb-Edu Convergence and Peak VRAM](docs/bench_40m_engram.svg)
+
 | Engine | Total Params (2D) | 2D Static B/p | Static / Peak VRAM | Train Tok/s | 40M Val PPL | To `50.54` PPL | To `87.82` PPL |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | PyTorch Fused AdamW (BF16 ref) | 135M (85M) | 16.00 | 1.54 / 6.75 GiB | 135.6k | 87.82 | — | 295.1s · 40.0M |
 | [`karpathy/nanochat`](https://github.com/karpathy/nanochat) `d12` (FP8 + VE) | 286M (85M) | 12.00 | 2.64 / 10.47 GiB | 204.2k* | 50.54 | 195.9s* · 40.0M | 80.3s* · 16.6M |
 | **Yunagi SOTA v4 (FP8, zero VE)** | **135M (85M)** | **3.02** | **0.71 / ~1.65 GiB** | **186.4k** | **49.41** | **200.1s · 37.2M** | **79.9s · 14.9M** |
+| **Yunagi SOTA v4 + 64M DRAM Engram** | **200M (85M)** | **3.02** | **0.72 / ~1.73 GiB** *(+0.26 GiB DRAM)* | **181.7k** | **48.68** | **197.0s · 35.8M** | **79.5s · 14.8M** |
 
 **Accounting notes:**
 - `*nanochat` train times and `204.2k tok/s` exclude its `14.3s` `torch.compile` startup (`190.3k tok/s` wall; `210.2s` wall to `50.54`; `94.6s` wall to `87.82`). Yunagi has zero compile wait (`182.9k` wall incl. 15 evals; `203.7s` wall to `50.54`; `81.4s` wall to `87.82`).
@@ -36,6 +39,8 @@ Live hardware measurement on **`10.21B-A1.15B` MoE** (`24L, D=2048, E=64 top-4 +
 
 ### 3. Blackwell NVFP4 MoE Experts (`sm_120`, Experts-Only)
 
+![Blackwell sm_120 NVFP4 Speed and MoE + Host-DRAM Engram Footprint](docs/bench_nvfp4_scale.svg)
+
 On Blackwell (`sm_100` / `sm_120`, CUDA 12.8+), `--nvfp4-experts` runs routed MoE expert forward and `dX` GEMMs on native `CUDA_R_4F_E2M1` Tensor Cores (`128×4` swizzled `VEC16_UE4M3` block-16 scaling, 2D `16×16` weight quantization from `2.02 B/p` FP8-SR master weights, unbiased stochastic rounding on `dY`, and `FP8 E5M2×E4M3` `dW`), while keeping attention, shared FFN, router, embeddings, and `lm_head` in FP8/BF16:
 
 | Benchmark (RTX PRO 6000 Blackwell) | FP8 Experts | **NVFP4 Experts** | Delta |
@@ -48,7 +53,14 @@ On Blackwell (`sm_100` / `sm_120`, CUDA 12.8+), `--nvfp4-experts` runs routed Mo
 
 *Note: NVFP4 Tensor Cores shine on wider coarse experts (`d_exp >= 2048`); on tiny narrow experts (`moe-518m`, `d_exp=512`), `FP8` and `NVFP4` run at similar speed while NVFP4 still improves PPL via finer block-16 scaling + `E5M2` `dW`.*
 
-### 4. Long-Run Stochastic-Rounding Endurance
+### 4. Qwen4 / DeepSeek-Style Engram Conditional Memory (`--engram`, DRAM or VRAM)
+
+`--engram` attaches multi-head hashed bigram + trigram conditional memory (distinct prime buckets, RMSNorm context-aware sigmoid gating, causal dilated depthwise `conv1d`, and `4.13 B/p` lazy sparse Row-wise Adam with BF16 stochastic rounding) to early layer(s) (default `L2`). Placement is configurable via `--engram-device dram|vram`:
+
+- **40.0M FineWeb-Edu (`135M` SOTA + `64M` DRAM Engram, `L2`):** **`48.68` Val PPL** (`−0.73 PPL` vs `49.41` baseline, lower at every checkpoint from `13M` to `40M`), **`181.7k tok/s`** (`−2.5%` overhead), **`+0.01 GiB` static VRAM** (`0.26 GiB` Host DRAM).
+- **`15B-A1B` + `4.0B` DRAM Engram (`19.05B` total / `1.16B` active, `moe-15b-coarse --nvfp4-experts`):** **`29.27 GiB` static VRAM** (`+0.04 GiB` over `29.23 GiB` baseline; `0.13 GiB` total Engram VRAM) + **`15.38 GiB` Host DRAM**, with **zero throughput penalty** (`4.9k` vs `4.8k tok/s`).
+
+### 5. Long-Run Stochastic-Rounding Endurance
 - **1.00B-token math reasoner (`0.15B`):** `30,518` continuous steps in `3.2 hrs` (`6.2 GiB` peak VRAM) with zero `BF16-SR` / `int8` momentum drift (`14.09 → 10.56` Val PPL, `12.0%` zero-shot greedy exact-match on held-out GSM8K).
 - **400M-token FineWeb-Edu (`135M`):** `12,207` continuous steps to `31.01` Val PPL.
 
@@ -110,45 +122,146 @@ PT_CUDA_ARCH=sm_120 cargo build --release --bin yunagi
 
 ## Usage
 
-### 1. Verify CUDA Kernels (`9/9` Self-Tests)
+### 1. Verify CUDA Kernels (`13/13` Self-Tests)
 ```bash
 yunagi --self-test
 ```
 
-### 2. Synthetic Throughput & Live VRAM Check (No Dataset Required)
+### 2. Model Profiles (`configs/*.conf`)
+All model architectures (dense, MoE, and Engram) live as plain-text `key = value` files under [`configs/`](configs/). Copy and edit any file to create a custom model profile — CLI flags stay focused on runtime, data, checkpointing, and hardware overrides.
+
+| Dense Profiles | Params | Static VRAM | Target GPU | MoE Profiles | Total / Active | Static VRAM | Target GPU |
+|---|---:|---:|---|---|---:|---:|---|
+| `dense-135m.conf` | `135M` | `~0.8 GiB` | 4–8 GB+ | `moe-518m.conf` | `518M / 136M` | `~1.9 GiB` | 8 GB+ |
+| `dense-135m-engram150m.conf` | `286M` *(136M act)* | `~1.9 GiB` | 8–12 GB+ | `moe-1.5b.conf` | `1.49B / 236M` | `~3.2 GiB` | 8–12 GB |
+| `dense-350m.conf` | `336M` | `~1.2 GiB` | 8 GB+ | `moe-4b.conf` | `3.57B / 423M` | `~7.3 GiB` | 12–16 GB |
+| `dense-500m.conf` | `514M` | `~1.8 GiB` | 8–12 GB | `moe-7b.conf` | `6.98B / 748M` | `~14.0 GiB` | 16–24 GB |
+| `dense-1b.conf` | `1.05B` | `~3.5 GiB` | 8–12 GB | `moe-10b.conf` / `-coarse.conf` | `10.2B / 1.15B` | `~20.3 GiB` | 24–32 GB |
+| `dense-2b.conf` | `2.03B` | `~6.4 GiB` | 12–16 GB | `moe-15b.conf` / `-coarse.conf` | `15.0B / 1.15B` | `~29.4 GiB` | 32 GB (5090) |
+| `dense-4b.conf` | `4.03B` | `~12.2 GiB` | 16–24 GB | `moe-15b-engram4b.conf` | `19.0B / 1.16B` | `~29.3 GiB` *(+15.4G RAM)* | 32 GB + 32G RAM |
+| `dense-7b.conf` | `7.11B` | `~21.1 GiB` | 24–32 GB | `moe-20b.conf` / `moe-40b.conf` | `20.2B` / `40.1B` | `~39.6` / `~77.7 GiB` | 48–96 GB |
+| `dense-135m-frontier.conf` | `143.6M` *(135M inf)* | `~0.73 GiB` | 8 GB | `moe-4b-frontier.conf` | `3.5B / 420M` *(30 eff L)* | `~7.3 GiB` | 12–16 GB+ |
+| `dense-1b-frontier.conf` | `0.95B` *(0.90B inf)* | `~3.2 GiB` | 8–12 GB+ | *(All 5 frontier extensions configurable in any `.conf`)* | — | — | — |
+
+### 3. Synthetic Throughput & Live VRAM Check (No Dataset Required)
 ```bash
-# 135M Dense FP8 (SOTA v4)
-yunagi --preset 135m --fp8-gemm --sota --synth --steps 5
+# 350M Dense FP8 (SOTA v4)
+yunagi --config configs/dense-350m.conf --synth --steps 5
 
 # 10.2B-A1.15B Coarse ReLU^2 MoE with Blackwell NVFP4 Experts (fits 24-32 GB GPU)
-yunagi --preset moe-10b-coarse --nvfp4-experts --grad-ckpt --dion-div 4 --synth --steps 4
+yunagi --config configs/moe-10b-coarse.conf --nvfp4-experts --synth --steps 4
 
-# 3.6B-A423M ReLU^2 MoE with NVFP4 Experts (RTX 5090 / PRO 6000 --auto-vram)
-yunagi --preset moe-4b --nvfp4-experts --auto-vram --dion-div 4 --synth --steps 4
+# 15B-A1B + 4B Host-DRAM Engram (19.05B total, ~29.3 GiB static VRAM + 15.4 GiB Host DRAM)
+yunagi --config configs/moe-15b-engram4b.conf --nvfp4-experts --synth --steps 4
 ```
 
-### 3. Train on Tokenized `uint16` Binary Shards
+### 4. Pretraining, Zero-Tax Resume & Native SFT
 Prepare FineWeb-Edu shards (optional Python helper in [scripts/prep_fineweb.py](scripts/prep_fineweb.py)) or supply any flat little-endian `uint16` token file (`vocab=32768`):
 ```bash
-yunagi --preset 135m --fp8-gemm --sota \
-  --steps 1221 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
+# Pretrain with atomic zero-tax resumable snapshots (TSK2 v2)
+yunagi --config configs/dense-135m.conf --sota --fp8-gemm \
+  --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
+  --save-resume checkpoints/run.tsk2 --ckpt-every 2000 --keep-last 3 \
   --log logs/run.jsonl
+
+# Resume seamlessly with zero tax (exact step, RNG, optimizer & Engram state)
+# Tip: create a 'PAUSE' file in the working directory to snapshot cleanly and exit on demand.
+yunagi --config configs/dense-135m.conf --sota --fp8-gemm \
+  --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
+  --resume checkpoints/run.tsk2 --save-resume checkpoints/run.tsk2 --log logs/run.jsonl
+
+# Native assistant-only loss-masked SFT (auto-loads train.bin.mask, zero extra VRAM)
+yunagi --config configs/dense-135m-engram150m.conf --sft \
+  --steps 130 --mb 16 --grad-accum 1 \
+  --load-init checkpoints/base.bin --save-ckpt checkpoints/chat.bin \
+  --train data/everyday_chat/train.bin --val data/everyday_chat/val.bin
 ```
 
+### Frontier Architecture Extensions (`.conf` Keys)
+All five modern architecture extensions (inspired by Qwen3.5/4, Inkling-2, DeepSeek-V3, Kimi, and Gemma 3) are optional, default to off/standard, compose cleanly with `grad_ckpt`, `Engram`, `FP8`/`NVFP4` MoE, and zero-tax `TSK2` resume, and are configured solely inside `--config <file>`:
+
+| `.conf` Key(s) | Default | Description |
+|---|---|---|
+| `kv_sconv = 4` | `0` (off) | Identity-initialized causal depthwise short-conv on `K` & `V` before RoPE (Qwen3.5 / Inkling-2) |
+| `kv_heads = <K>` | `0` (MHA) | Grouped-Query Attention (GQA) KV head count (must divide `heads`; shrinks KV cache & speeds up FA2) |
+| `swa_window = <W>`, `swa_global_every = <N>` | `0`, `4` | Hybrid Sliding-Window Attention with true FA2 tile-skipping; every `N`-th layer + final layer stays global |
+| `attn_res_block = <B>` | `0` (off) | Block Attention Residuals (Kimi / Inkling-2): depth-wise RMSNorm softmax over block states; works with `grad_ckpt` & looping |
+| `loop_start`, `loop_end`, `loop_passes` | `0, 0, 1` | Looped Transformer Core: repeats physical layers `[loop_start..loop_end)` `K` times (`0 B/p` extra weight VRAM) |
+| `mtp_depth = 1`, `mtp_weight = 0.3` | `0`, `0.3` | DeepSeek-V3 / Qwen4 Multi-Token Prediction (`t+2` auxiliary head, shared `embed`/`lm_head`, discarded at inference) |
+
+**Matched 40.0M-Token FineWeb-Edu A/B Benchmarks** (`135M` SOTA v4 FP8 baseline, `seq_len=512`, RTX PRO 6000, identical data/seed/LR):
+
+| Configuration | Params (Train / Infer) | Static VRAM | Steady tok/s | Val PPL (40M) | Δ PPL vs Base |
+|---|---:|---:|---:|---:|---:|
+| **Baseline** (`dense-135m` SOTA v4 FP8) | 135.3M / 135.3M | 0.71 GiB | 186.4K | `49.41` | — |
+| `+ kv_sconv = 4` | 135.4M / 135.4M | 0.71 GiB | 141.1K | `49.38` | `-0.03` |
+| `+ kv_heads = 4, swa_window = 256` (3:1) | 125.9M / 125.9M | **0.68 GiB** | **210.6K (+13%)** | `50.44` | `+1.03` *(3× smaller KV)* |
+| `+ attn_res_block = 3` (replaces U-Net + `x0`) | 135.3M / 135.3M | 0.71 GiB | 170.3K | `49.41` | `0.00` *(works w/ `grad_ckpt`)* |
+| `+ loop_start=3, loop_end=9, loop_passes=2` (18 eff L) | **135.3M / 135.3M** | **0.71 GiB** | 138.3K | **`48.65`** | **`-0.76`** |
+| `+ mtp_depth = 1, mtp_weight = 0.3` | 143.6M / **135.3M** | 0.73 GiB | 154.6K | **`48.73`** | **`-0.68`** |
+| **Combined: Looped Core + MTP** (`dense-135m-frontier.conf`) | 143.6M / **135.3M** | **0.73 GiB** | 118.4K | **`48.27`** | **`-1.14`** |
+
 ### Key CLI Flags
+*(Model architecture & frontier keys — `d`, `layers`, `heads`, `kv_heads`, `hd`, `d_ff`, `vocab`, `seq_len`, `n_experts`, `top_k`, `d_exp`, `d_shared`, `tied_embed`, `relu2`, `engram_*`, `kv_sconv`, `swa_*`, `attn_res_block`, `loop_*`, `mtp_*` — are configured cleanly inside `--config <file>`.)*
+
 | Flag | Description |
 |---|---|
-| `--preset <name>` | `135m`, `1b`, `2b`, `moe-518m`, `moe-4b`, `moe-10b`, `moe-10b-coarse`, `moe-15b`, `moe-15b-coarse`, `moe-20b`, `moe-40b` |
-| `--sota` | SOTA v4 recipe (Polar Express + MuonEq + NorMuon + Cautious WD + WSD + `v_gate` + `o_gate` + U-Net + `smear_gate` + `ReLU²` + `γ=0.75`) |
+| `--config <file>` | Model profile `.conf` file (required; see `configs/*.conf` or copy to customize) |
+| `--sota` | Apply SOTA v4 recipe (Polar Express + MuonEq + NorMuon + Cautious WD + WSD + `v_gate` + `o_gate` + U-Net + `smear_gate` + `ReLU²` + `γ=0.75`) |
+| `--sft` | Supervised fine-tuning mode (assistant-only `.mask` loss masking with `ignore_index=-100`, `0.15×` LR, `0` WD) |
 | `--fp8-gemm` / `--no-fp8-gemm` | Dynamic FP8 `E4M3` fwd / paired `E5M2` bwd GEMMs (`sm_89+`; auto-disables cleanly on `sm_80/86`) |
 | `--fp8-experts` / `--no-fp8-experts` | Native `2.02 B/p` FP8-SR MoE experts (`sm_89+` required) |
-| `--nvfp4-experts` / `--cache-fp4-wt` | Blackwell `sm_100+/120` NVFP4 (`E2M1` + `VEC16_UE4M3`) MoE experts (keeps `2.02 B/p` FP8-SR master weights; optional `+1.125 B/p` cached `W_fp4`+`W_fp4^T`) |
-| `--dion-div <k>` | Expert-only Dion orthogonalization divisor (e.g., `2` or `4` for faster large-MoE optimizer steps) |
+| `--nvfp4-experts` / `--cache-fp4-wt` | Blackwell `sm_100+/120` NVFP4 (`E2M1` + `VEC16_UE4M3`) MoE experts (keeps `2.02 B/p` FP8-SR master weights; optional cached `W_fp4`+`W_fp4^T`) |
+| `--engram` / `--engram-device dram\|vram` | Enable Qwen4 / DeepSeek-style hashed $n$-gram Engram memory (`4.13 B/p` lazy sparse Row-Adam) and choose Host DRAM or GPU VRAM |
+| `--engram-params <N>` / `--engram-lr <F>` | Override Engram table size (e.g. `150m`, `4b`) or sparse table LR |
 | `--grad-ckpt` / `--no-grad-ckpt` / `--ckpt-layers <K>` | Full, disabled, or selective first-`K` layer activation checkpointing |
 | `--cache-fp8-wt` / `--auto-vram` | Cache transposed `W_fp8^T` (or `W_fp4`+`W_fp4^T`) or auto-tune checkpointing + caching to available VRAM |
-| `--mb <n>` / `--grad-accum <n>` | Microbatch size and gradient accumulation steps |
-| `--muon-lr-scale <f>` / `--muon-wd <f>` / `--init-gamma <f>` / `--bias-gamma <f>` | Optimizer LR/WD, matrix-only `γ`-init, and MoE router bias balance overrides |
-| `--relu2` / `--no-relu2` / `--no-ogate` / `--no-unet` | Architecture and ablation switches (`--relu2` works for both dense and MoE experts) |
+| `--mb <n>` / `--grad-accum <n>` / `--steps <n>` | Override microbatch size, gradient accumulation steps, or total optimizer steps |
+| `--lr <f>` / `--muon-lr <f>` / `--muon-lr-scale <f>` / `--muon-wd <f>` / `--warmup <n>` | Runtime optimizer and schedule overrides |
+| `--save-resume <path>` / `--resume <path>` / `--ckpt-every <n>` / `--keep-last <n>` | Atomic zero-tax full-state `TSK2` snapshots & rolling retention |
+| `--load-init <bin>` / `--save-ckpt <bin>` / `--start-step <n>` | Weights-only `TSKI` v1 checkpoints (for SFT / inference / continuation) |
+
+---
+
+## Checkpointing & Zero-Tax Resume
+
+Multi-day pretraining runs need crash-safe snapshots that resume without a loss spike or wasted warmup. Yunagi provides two checkpoint formats:
+
+| Format | Flags | Contents | Use Case |
+|---|---|---|---|
+| **Full-State Snapshot (`TSK2` v2)** | `--save-resume`, `--resume` | Exact step, LR/data cursor, `adam_step`, Philox `sr_seed`, all weights (BF16 / FP8-SR + scales), `int8` Muon momentum + scales + NorMuon `v`, Adam `m`/`v`, MoE `expert_bias`, and full Engram `w`/`m`/`v`/`step` | Pausing, crash recovery, and multi-day pretraining with **zero resume tax** (`step3_diff = 0.000000` in `--self-test`) |
+| **Weights-Only (`TSKI` v1)** | `--save-ckpt`, `--load-init` | Compact BF16/FP8 model + Engram weights only | Inference, SFT (`--sft`), or starting a new LR schedule (`--start-step`) |
+
+### Multi-Day Pretraining & Crash Recovery
+```bash
+# Start a long run with periodic atomic full-state snapshots (keeps latest 3 step archives)
+yunagi --config configs/dense-350m.conf \
+  --steps 50000 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
+  --save-resume checkpoints/dense350m.tsk2 --ckpt-every 2000 --keep-last 3 \
+  --save-ckpt checkpoints/dense350m_final.bin \
+  --log logs/dense350m.jsonl
+
+# Resume after a crash, reboot, or pause — exact step, data position, RNG, and optimizer state
+yunagi --config configs/dense-350m.conf \
+  --steps 50000 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
+  --resume checkpoints/dense350m.tsk2 \
+  --save-resume checkpoints/dense350m.tsk2 --ckpt-every 2000 --keep-last 3 \
+  --save-ckpt checkpoints/dense350m_final.bin \
+  --log logs/dense350m.jsonl
+```
+
+### Safety & Operational Details
+- **Crash-safe atomic writes:** Every `TSK2` snapshot writes to `<path>.tmp`, flushes to disk (`sync_all()`), and atomically renames over `<path>` — a power loss mid-write never corrupts your previous snapshot.
+- **Rolling retention (`--keep-last <N>`):** Alongside the always-latest `<path>`, periodic saves copy `<path>.step<S>` and prune older archives beyond `N` (default `3`, set `1` to keep only the latest file).
+- **Graceful on-demand pause:** Need the GPU back mid-run? Create an empty `PAUSE` file in the working directory (or `<save_resume>.pause`):
+  ```bash
+  touch PAUSE                  # Linux / WSL
+  New-Item PAUSE -ItemType File  # Windows PowerShell
+  ```
+  Yunagi finishes the current optimizer step, writes a clean atomic `TSK2` snapshot, removes the `PAUSE` trigger file, and exits cleanly.
+- **Seamless log continuation:** When `--resume` is active, `--log <jsonl>` appends to the existing log file rather than overwriting it.
+- **Cross-device Engram & cache portability:** A `TSK2` snapshot saved with `--engram-device dram` can be resumed directly on `--engram-device vram` (and vice versa), and cached FP8/NVFP4 expert transposes (`--cache-fp8-wt` / `--cache-fp4-wt`) are automatically rebuilt on restore.
+- **Weights-only handoff to SFT:** Pair `--save-resume` (for recovery during pretraining) with `--save-ckpt` (for a clean `TSKI` weights file at the end), then pass `--load-init <file> --sft` to fine-tune.
 
 ---
 
@@ -158,7 +271,7 @@ Yunagi stands directly on open research and code from the community — with spe
 
 - **[`karpathy/nanochat`](https://github.com/karpathy/nanochat)** (Andrej Karpathy and contributors): Many of Yunagi's optimizer and architectural gains (Polar Express orthogonalization, MuonEq row equilibration, NorMuon factored variance, Cautious weight decay, `smear_gate`, `resid`/`x0`/`backout` lambdas, `ReLU²` MLP, logit softcap, WSD + momentum schedule, and FP8 `E5M2` backward scaling) were studied from and adapted from `nanochat`.
 - **[`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt)** (Keller Jordan et al.): Muon optimizer, symmetric U-Net skip connections, and ResFormer value residuals.
-- **DeepSeek-V3**: Aux-loss-free MoE router bias load balancing.
+- **DeepSeek-V3 & Engram (`arXiv:2601.07372`) / Qwen3.5 & Qwen4 / Kimi / Inkling-2 / Gemma 3:** Aux-loss-free MoE router bias load balancing, Multi-Token Prediction (MTP), hashed multi-head $n$-gram conditional memory (Engram / PLE), causal KV short-convolution, Block Attention Residuals (AttnRes), Looped Transformer depth reuse, and GQA + Hybrid Sliding-Window Attention.
 - **NVIDIA NVFP4 Pretraining**: 2D `16×16` weight scaling, 1D block-16 `UE4M3` micro-scaling, and stochastic gradient rounding design for Blackwell `sm_120` experts.
 - **Gated Attention** (NeurIPS 2025) & **FlashAttention-2** (Tri Dao): Per-head attention output gating and tiled online-softmax attention.
 
@@ -166,11 +279,12 @@ Yunagi stands directly on open research and code from the community — with spe
 
 ## Repository Layout
 
-- `rust-engine/` — Standalone Rust + CUDA engine (`src/muon_main.rs`, `src/muon_ffi.rs`, `kernels/muon_cuda.cu`, `build.rs`)
+- `configs/` — Ready-to-run dense, MoE, and Engram `.conf` profiles (`135M`–`7B` dense, `518M`–`40B` MoE)
+- `rust-engine/` — Standalone Rust + CUDA engine (`src/muon_main.rs`, `src/engram.rs`, `src/muon_ffi.rs`, `kernels/muon_cuda.cu`, `build.rs`)
 - `install.sh` / `install.ps1` — Linux/WSL and Windows installers
 - `docs/showcase.html` — Interactive offline benchmark & VRAM report
 - `logs/` — Verified `.jsonl` benchmark logs referenced in this README
-- `scripts/prep_fineweb.py` — Optional FineWeb-Edu `uint16` tokenizer helper
+- `scripts/` — Optional helpers (`prep_fineweb.py`, `prep_sft.py`, `chat_engram.py`, `export_hf.py`)
 
 ## License
 

@@ -25,6 +25,8 @@ extern "C" {
     pub fn tm_sm_version() -> i32;
     pub fn tm_malloc(bytes: usize) -> *mut c_void;
     pub fn tm_free(p: *mut c_void);
+    pub fn tm_host_alloc(bytes: usize) -> *mut c_void;
+    pub fn tm_host_free(p: *mut c_void);
     pub fn tm_memset_zero(p: *mut c_void, bytes: usize) -> i32;
     pub fn tm_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
     pub fn tm_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
@@ -294,4 +296,100 @@ extern "C" {
         beta_m: f32, is_first: i32, use_sr: i32, seed_base: u32,
     ) -> i32;
     pub fn tm_nvfp4_self_test() -> i32;
+
+    pub fn tm_engram_gather_vram(
+        row_ids: *const u32, table_w: *const Bf16, e_mem: *mut Bf16,
+        n_tok: i32, n_heads: i32, d_head: i32,
+    );
+    pub fn tm_engram_scatter_slots_f32(
+        slot_ids: *const u32, de_mem: *const Bf16, grad_slots: *mut f32,
+        n_tok: i32, n_heads: i32, d_head: i32,
+    );
+    pub fn tm_engram_sparse_adam_vram(
+        uniq_rows: *const u32, grad_slots: *const f32,
+        table_w: *mut Bf16, table_m: *mut Bf16, table_v: *mut f32, table_step: *mut u32,
+        n_uniq: i32, d_head: i32, lr: f32, beta1: f32, beta2: f32, eps: f32, seed: u32,
+    );
+    pub fn tm_engram_gate_fwd(
+        h_in: *const Bf16, k_in: *const Bf16, v_in: *const Bf16,
+        v_norm_out: *mut Bf16, alpha_out: *mut f32, inv_h_out: *mut f32,
+        inv_k_out: *mut f32, inv_v_out: *mut f32, dot_out: *mut f32,
+        n_tok: i32, d: i32,
+    );
+    pub fn tm_engram_conv_fwd(
+        h_in: *const Bf16, v_in: *const Bf16, alpha: *const f32,
+        v_norm: *const Bf16, w_conv: *const Bf16,
+        c_out: *mut Bf16, h_out: *mut Bf16,
+        b: i32, t: i32, d: i32, ksz: i32, dil: i32,
+    );
+    pub fn tm_engram_conv_bwd(
+        dh_out: *const Bf16, c_out: *const Bf16, v_norm: *const Bf16, w_conv: *const Bf16,
+        dv_norm_out: *mut Bf16, dw_conv_acc: *mut f32,
+        b: i32, t: i32, d: i32, ksz: i32, dil: i32,
+    );
+    pub fn tm_engram_gate_bwd(
+        dh_out: *const Bf16, dv_norm: *const Bf16,
+        h_in: *const Bf16, k_in: *const Bf16, v_in: *const Bf16, v_norm: *const Bf16,
+        alpha_buf: *const f32, inv_h_buf: *const f32, inv_k_buf: *const f32,
+        inv_v_buf: *const f32, dot_buf: *const f32,
+        dh_in_out: *mut Bf16, dk_out: *mut Bf16, dv_out: *mut Bf16,
+        n_tok: i32, d: i32,
+    );
+    pub fn tm_engram_self_test() -> i32;
+    pub fn tm_qkv_sconv_fwd(
+        qkv: *mut Bf16, kv_raw: *mut Bf16,
+        w_k: *const Bf16, w_v: *const Bf16,
+        b: i32, t: i32, d: i32, kv_d: i32, ksz: i32,
+    );
+    pub fn tm_qkv_sconv_bwd(
+        dqkv: *mut Bf16, kv_raw: *const Bf16,
+        w_k: *const Bf16, w_v: *const Bf16,
+        g_wk: *mut f32, g_wv: *mut f32, tmp_dkv: *mut Bf16,
+        b: i32, t: i32, d: i32, kv_d: i32, ksz: i32,
+    );
+    pub fn tm_qkv_sconv_self_test() -> i32;
+    pub fn tm_qkv_rope_qknorm_vresid_gqa_fwd(
+        qkv: *const Bf16, q: *mut Bf16, k: *mut Bf16, v: *mut Bf16,
+        v0_buf: *mut Bf16, v_lam_ptr: *const Bf16,
+        h_n1: *const Bf16, v_gate_w: *const Bf16,
+        q_inv_rms: *mut f32, k_inv_rms: *mut f32,
+        b: i32, h: i32, h_kv: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
+    );
+    pub fn tm_qkv_rope_qknorm_vresid_gqa_bwd(
+        dq: *const Bf16, dk: *const Bf16, dv: *const Bf16,
+        q_norm: *const Bf16, k_norm: *const Bf16,
+        qkv_in: *const Bf16, v0_buf: *const Bf16, v_lam_ptr: *const Bf16,
+        h_n1: *const Bf16, v_gate_w: *const Bf16,
+        q_inv_rms: *const f32, k_inv_rms: *const f32,
+        dqkv_out: *mut Bf16, dv0_acc: *mut f32, dv_lam_acc: *mut f32,
+        dv_gate_acc: *mut f32, dh_n1_gate_acc: *mut f32,
+        b: i32, h: i32, h_kv: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
+    );
+    pub fn tm_flash_attn_gqa_swa_fwd(
+        q: *const Bf16, k: *const Bf16, v: *const Bf16,
+        o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, h_kv: i32, t: i32, hd: i32, scale_mult: f32, window: i32,
+    );
+    pub fn tm_flash_attn_gqa_swa_bwd(
+        q: *const Bf16, k: *const Bf16, v: *const Bf16,
+        o_btd: *const Bf16, do_btd: *const Bf16, lse: *const f32, d_tmp: *mut f32,
+        dq: *mut Bf16, dk: *mut Bf16, dv: *mut Bf16,
+        b: i32, h: i32, h_kv: i32, t: i32, hd: i32, scale_mult: f32, window: i32,
+    );
+    pub fn tm_gqa_swa_self_test() -> i32;
+    pub fn tm_attn_res_fwd(
+        c_ptrs_host: *const *const Bf16,
+        q: *const Bf16, h_out: *mut Bf16,
+        w_out: *mut f32, inv_out: *mut f32,
+        n_tok: i32, d: i32, m: i32,
+    );
+    pub fn tm_attn_res_bwd(
+        dh_out: *const Bf16,
+        c_ptrs_host: *const *const Bf16,
+        q: *const Bf16, w_buf: *const f32, inv_buf: *const f32,
+        dc_ptrs_host: *const *mut f32, dq_acc: *mut f32,
+        n_tok: i32, d: i32, m: i32,
+    );
+    pub fn tm_attn_res_self_test() -> i32;
+    pub fn tm_concat2_bf16(a: *const Bf16, b: *const Bf16, out: *mut Bf16, n_tok: i32, d: i32);
+    pub fn tm_split_add_bf16(grad_in: *const Bf16, da_acc: *mut Bf16, db_out: *mut Bf16, n_tok: i32, d: i32);
 }

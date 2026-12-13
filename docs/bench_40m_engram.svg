@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390">
+  <rect width="920" height="390" rx="10" fill="#2b312d"/>
+  <rect x="0.5" y="0.5" width="919" height="389" rx="10" fill="none" stroke="rgba(241,235,221,0.14)"/>
+
+  <text x="24" y="30" fill="#f1ebdd" font-size="15.5" font-family="Georgia,Palatino,serif">Matched 40.0M-Token FineWeb-Edu (135M active · RTX PRO 6000)</text>
+  <text x="602" y="30" fill="#f1ebdd" font-size="15.5" font-family="Georgia,Palatino,serif">Peak Training VRAM</text>
+  <line x1="580" y1="18" x2="580" y2="372" stroke="rgba(241,235,221,0.10)"/>
+
+  <line x1="58" x2="520" y1="311.0" y2="311.0" stroke="rgba(241,235,221,0.08)"/><text x="50" y="314.5" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">50</text><line x1="58" x2="520" y1="276.9" y2="276.9" stroke="rgba(241,235,221,0.08)"/><text x="50" y="280.4" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">100</text><line x1="58" x2="520" y1="242.7" y2="242.7" stroke="rgba(241,235,221,0.08)"/><text x="50" y="246.2" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">200</text><line x1="58" x2="520" y1="197.6" y2="197.6" stroke="rgba(241,235,221,0.08)"/><text x="50" y="201.1" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">500</text><line x1="58" x2="520" y1="163.4" y2="163.4" stroke="rgba(241,235,221,0.08)"/><text x="50" y="166.9" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">1000</text><line x1="58" x2="520" y1="129.3" y2="129.3" stroke="rgba(241,235,221,0.08)"/><text x="50" y="132.8" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">2000</text><line x1="58" x2="520" y1="84.1" y2="84.1" stroke="rgba(241,235,221,0.08)"/><text x="50" y="87.6" text-anchor="end" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">5000</text><line x1="90.6" x2="90.6" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="90.6" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">1M</text><line x1="169.3" x2="169.3" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="169.3" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">2M</text><line x1="273.2" x2="273.2" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="273.2" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">5M</text><line x1="351.9" x2="351.9" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="351.9" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">10M</text><line x1="430.5" x2="430.5" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="430.5" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">20M</text><line x1="509.2" x2="509.2" y1="58" y2="330" stroke="rgba(241,235,221,0.06)"/><text x="509.2" y="347" text-anchor="middle" fill="#848377" font-size="10.5" font-family="ui-monospace,Consolas,monospace">40M</text>
+  <line x1="58" x2="520" y1="330" y2="330" stroke="rgba(241,235,221,0.25)"/>
+  <line x1="58" x2="58" y1="58" y2="330" stroke="rgba(241,235,221,0.25)"/>
+  <text x="289" y="376" text-anchor="middle" fill="#b6b1a3" font-size="11.5" font-family="-apple-system,Segoe UI,sans-serif">Training Tokens (log scale · 32K batch, T=512)</text>
+  <text x="16" y="194" text-anchor="middle" fill="#b6b1a3" font-size="11.5" font-family="-apple-system,Segoe UI,sans-serif" transform="rotate(-90 16 194)">Validation PPL (lower is better)</text>
+
+  <line x1="58" x2="520" y1="310.5" y2="310.5" stroke="rgba(141,181,217,0.32)" stroke-dasharray="4 4"/>
+  <polyline points="68.0,68.6 146.7,126.5 225.3,172.3 303.9,206.5 350.0,226.1 382.6,240.5 407.9,250.4 428.6,257.9 446.1,264.4 461.2,270.2 474.6,274.8 486.6,278.8 497.4,281.4 507.2,283.0 509.2,283.3" fill="none" stroke="#de8a78" stroke-width="1.8" stroke-dasharray="5 4"/>
+  <polyline points="68.0,141.6 146.7,184.1 225.3,207.8 303.9,241.0 350.0,259.7 382.6,272.0 407.9,282.7 428.6,290.8 446.1,296.4 461.2,300.8 474.6,304.0 486.6,306.8 497.4,309.0 507.2,310.3 509.2,310.5" fill="none" stroke="#8db5d9" stroke-width="2.0"/>
+  <polyline points="68.0,141.9 146.7,187.7 225.3,222.3 303.9,252.7 350.0,270.0 382.6,279.4 407.9,286.4 428.6,292.8 446.1,297.6 461.2,301.8 474.6,304.9 486.6,307.7 497.4,309.9 507.2,311.4 509.2,311.6" fill="none" stroke="#e6b877" stroke-width="2.1"/>
+  <polyline points="68.0,140.9 146.7,188.1 225.3,222.2 303.9,252.5 350.0,268.6 382.6,279.4 407.9,286.7 428.6,293.4 446.1,298.3 461.2,302.5 474.6,305.7 486.6,308.5 497.4,310.6 507.2,312.2 509.2,312.3"  fill="none" stroke="#7bcfa4" stroke-width="2.8"/>
+
+  <circle cx="509.2" cy="283.3" r="3" fill="#de8a78"/>
+  <circle cx="509.2" cy="310.5" r="3" fill="#8db5d9"/>
+  <circle cx="509.2" cy="311.6" r="3" fill="#e6b877"/>
+  <circle cx="509.2" cy="312.3" r="4" fill="#7bcfa4"/>
+
+  <text x="517.2" y="287.3" fill="#de8a78" font-size="11" font-family="ui-monospace,Consolas,monospace">87.82</text>
+  <text x="517.2" y="298.6" fill="#8db5d9" font-size="11" font-family="ui-monospace,Consolas,monospace">50.54</text>
+  <text x="517.2" y="312.6" fill="#e6b877" font-size="11" font-family="ui-monospace,Consolas,monospace">49.41</text>
+  <text x="517.2" y="326.6" fill="#7bcfa4" font-size="11.5" font-weight="700" font-family="ui-monospace,Consolas,monospace">48.68</text>
+
+  <g font-family="-apple-system,Segoe UI,sans-serif" font-size="10.8">
+    <rect x="282" y="64" width="232" height="82" rx="5" fill="rgba(43,49,45,0.92)" stroke="rgba(241,235,221,0.12)"/>
+    <line x1="292" x2="308" y1="80" y2="80" stroke="#7bcfa4" stroke-width="2.6"/>
+    <text x="314" y="84" fill="#f1ebdd">Yunagi + 64M DRAM Engram (48.68)</text>
+    <line x1="292" x2="308" y1="98" y2="98" stroke="#e6b877" stroke-width="2.1"/>
+    <text x="314" y="102" fill="#b6b1a3">Yunagi SOTA v4 baseline (49.41)</text>
+    <line x1="292" x2="308" y1="116" y2="116" stroke="#8db5d9" stroke-width="2.0"/>
+    <text x="314" y="120" fill="#b6b1a3">nanochat d12 FP8 + VE (50.54)</text>
+    <line x1="292" x2="308" y1="134" y2="134" stroke="#de8a78" stroke-width="1.8" stroke-dasharray="4 3"/>
+    <text x="314" y="138" fill="#b6b1a3">PyTorch Fused AdamW (87.82)</text>
+  </g>
+
+  <g font-family="-apple-system,Segoe UI,sans-serif">
+    <text x="602" y="86" fill="#f1ebdd" font-size="12" font-weight="500">nanochat d12</text><text x="896" y="86" text-anchor="end" fill="#8db5d9" font-size="11" font-family="ui-monospace,Consolas,monospace">10.47 GiB</text><rect x="602" y="93" width="294" height="16" rx="3" fill="rgba(241,235,221,0.07)"/><rect x="602" y="93" width="294.0" height="16" rx="3" fill="#8db5d9"/><text x="602" y="122" fill="#848377" font-size="10.5">286M (151M VE) · 50.54 PPL</text><text x="602" y="149" fill="#f1ebdd" font-size="12" font-weight="500">PyTorch AdamW</text><text x="896" y="149" text-anchor="end" fill="#de8a78" font-size="11" font-family="ui-monospace,Consolas,monospace">6.75 GiB</text><rect x="602" y="156" width="294" height="16" rx="3" fill="rgba(241,235,221,0.07)"/><rect x="602" y="156" width="189.5" height="16" rx="3" fill="#de8a78"/><text x="602" y="185" fill="#848377" font-size="10.5">135M BF16 · 87.82 PPL</text><text x="602" y="212" fill="#f1ebdd" font-size="12" font-weight="500">Yunagi SOTA v4</text><text x="896" y="212" text-anchor="end" fill="#e6b877" font-size="11" font-family="ui-monospace,Consolas,monospace">~1.65 GiB (1/6.3×)</text><rect x="602" y="219" width="294" height="16" rx="3" fill="rgba(241,235,221,0.07)"/><rect x="602" y="219" width="46.3" height="16" rx="3" fill="#e6b877"/><text x="602" y="248" fill="#848377" font-size="10.5">135M FP8 · 49.41 PPL</text><text x="602" y="275" fill="#f1ebdd" font-size="12" font-weight="500">Yunagi + 64M Engram</text><text x="896" y="275" text-anchor="end" fill="#7bcfa4" font-size="11" font-family="ui-monospace,Consolas,monospace">~1.73 GiB (+0.26 RAM)</text><rect x="602" y="282" width="294" height="16" rx="3" fill="rgba(241,235,221,0.07)"/><rect x="602" y="282" width="48.6" height="16" rx="3" fill="#7bcfa4"/><text x="602" y="311" fill="#848377" font-size="10.5">200M · 48.68 PPL</text>
+    <text x="602" y="372" fill="#848377" font-size="10.5">~1/6.3× peak VRAM vs nanochat d12 · 0.01 GiB static Engram cost</text>
+  </g>
+</svg>

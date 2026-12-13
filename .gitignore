@@ -1,7 +1,8 @@
-# Large datasets, checkpoints, and build artifacts
+# Large datasets, checkpoints, exports, and build artifacts
 data/
 checkpoints/
 ckpts/
+exports/
 *.bin
 *.pt
 *.pth

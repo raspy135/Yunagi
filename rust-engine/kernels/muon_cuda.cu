@@ -131,6 +131,17 @@ extern "C" void* tm_malloc(size_t bytes) {
 }
 
 extern "C" void tm_free(void* p) { if (p) cudaFree(p); }
+extern "C" void* tm_host_alloc(size_t bytes) {
+    void* p = nullptr;
+    if (bytes == 0) bytes = 16;
+    cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocDefault);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "[tsuki-muon] cudaHostAlloc(%.2f MiB) failed: %s\n", (double)bytes / 1048576.0, cudaGetErrorString(e));
+        return nullptr;
+    }
+    return p;
+}
+extern "C" void tm_host_free(void* p) { if (p) cudaFreeHost(p); }
 extern "C" int tm_memset_zero(void* p, size_t bytes) { TM_CHECK_CUDA(cudaMemsetAsync(p, 0, bytes, s_stream)); return 0; }
 extern "C" int tm_h2d(void* dst, const void* src, size_t bytes) { TM_CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, s_stream)); return 0; }
 extern "C" int tm_d2h(void* dst, const void* src, size_t bytes) { TM_CHECK_CUDA(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost, s_stream)); return 0; }
@@ -1975,9 +1986,9 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
     __nv_bfloat16* __restrict__ v0_buf, const __nv_bfloat16* __restrict__ v_lam_ptr,
     const __nv_bfloat16* __restrict__ h_n1, const __nv_bfloat16* __restrict__ v_gate_w,
     float* __restrict__ q_inv_rms, float* __restrict__ k_inv_rms,
-    int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
+    int B, int H, int H_kv, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
-    // 1 warp (32 threads) per (b, h, t) head vector! Supports HD=64 (2 elems/lane) and HD=128 (4 elems/lane)
+    // 1 warp (32 threads) per (b, h, t) head vector! Supports HD=64 (2 elems/lane), HD=128 (4 elems/lane), and GQA (H_kv <= H)!
     int idx_bht = blockIdx.x * blockDim.y + threadIdx.y;
     int total = B * H * T;
     if (idx_bht >= total) return;
@@ -1985,14 +1996,19 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
     int h = (idx_bht / T) % H;
     int b = idx_bht / (H * T);
     int D = H * HD;
+    int KV_D = H_kv * HD;
+    int QKV_D = D + 2 * KV_D;
     int lane = threadIdx.x; // 0..31
+    bool has_kv = (h < H_kv);
 
-    const __nv_bfloat16* row = qkv + ((int64_t)(b * T + t)) * (3 * D);
+    const __nv_bfloat16* row = qkv + ((int64_t)(b * T + t)) * QKV_D;
     const __nv_bfloat16* q_in = row + h * HD;
-    const __nv_bfloat16* k_in = row + D + h * HD;
-    const __nv_bfloat16* v_in = row + 2 * D + h * HD;
+    const __nv_bfloat16* k_in = has_kv ? (row + D + h * HD) : nullptr;
+    const __nv_bfloat16* v_in = has_kv ? (row + D + KV_D + h * HD) : nullptr;
 
     int64_t out_off = (int64_t)idx_bht * HD;
+    int64_t kv_idx = (int64_t)(b * H_kv + h) * T + t;
+    int64_t kv_off = kv_idx * HD;
     float q_rot[4], k_rot[4]; // max HD=128 -> 2 pairs = 4 floats per lane
     int pairs_per_lane = (HD / 2) / 32; // 1 for HD=64, 2 for HD=128
 
@@ -2007,13 +2023,15 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
             float cs, sn;
             __sincosf(ang, &sn, &cs);
             float q0 = __bfloat162float(q_in[e0]), q1 = __bfloat162float(q_in[e1]);
-            float k0 = __bfloat162float(k_in[e0]), k1 = __bfloat162float(k_in[e1]);
             float qr0 = q0 * cs - q1 * sn, qr1 = q0 * sn + q1 * cs;
-            float kr0 = k0 * cs - k1 * sn, kr1 = k0 * sn + k1 * cs;
             q_rot[2 * p] = qr0; q_rot[2 * p + 1] = qr1;
-            k_rot[2 * p] = kr0; k_rot[2 * p + 1] = kr1;
             q_ss += qr0 * qr0 + qr1 * qr1;
-            k_ss += kr0 * kr0 + kr1 * kr1;
+            if (has_kv) {
+                float k0 = __bfloat162float(k_in[e0]), k1 = __bfloat162float(k_in[e1]);
+                float kr0 = k0 * cs - k1 * sn, kr1 = k0 * sn + k1 * cs;
+                k_rot[2 * p] = kr0; k_rot[2 * p + 1] = kr1;
+                k_ss += kr0 * kr0 + kr1 * kr1;
+            }
         }
     }
 
@@ -2021,18 +2039,18 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
     if (use_qknorm) {
         for (int sh = 16; sh > 0; sh >>= 1) {
             q_ss += __shfl_xor_sync(0xffffffff, q_ss, sh);
-            k_ss += __shfl_xor_sync(0xffffffff, k_ss, sh);
+            if (has_kv) k_ss += __shfl_xor_sync(0xffffffff, k_ss, sh);
         }
         q_inv = rsqrtf(q_ss / (float)HD + 1e-12f);
-        k_inv = rsqrtf(k_ss / (float)HD + 1e-12f);
-        if (lane == 0) {
-            q_inv_rms[idx_bht] = q_inv;
-            k_inv_rms[idx_bht] = k_inv;
+        if (lane == 0) q_inv_rms[idx_bht] = q_inv;
+        if (has_kv) {
+            k_inv = rsqrtf(k_ss / (float)HD + 1e-12f);
+            if (lane == 0) k_inv_rms[kv_idx] = k_inv;
         }
     }
 
     float lam = 0.0f;
-    if (use_vresid && !is_layer0) {
+    if (has_kv && use_vresid && !is_layer0) {
         if (v_gate_w && h_n1) {
             float xv = __bfloat162float(h_n1[(int64_t)(b * T + t) * D + lane]);
             float wv = __bfloat162float(v_gate_w[h * 33 + lane]);
@@ -2054,25 +2072,42 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
             int e0 = 2 * pair_i, e1 = e0 + 1;
             q_out[out_off + e0] = __float2bfloat16(q_rot[2 * p] * q_inv);
             q_out[out_off + e1] = __float2bfloat16(q_rot[2 * p + 1] * q_inv);
-            k_out[out_off + e0] = __float2bfloat16(k_rot[2 * p] * k_inv);
-            k_out[out_off + e1] = __float2bfloat16(k_rot[2 * p + 1] * k_inv);
+            if (has_kv) {
+                k_out[kv_off + e0] = __float2bfloat16(k_rot[2 * p] * k_inv);
+                k_out[kv_off + e1] = __float2bfloat16(k_rot[2 * p + 1] * k_inv);
 
-            float v0a = __bfloat162float(v_in[e0]), v0b = __bfloat162float(v_in[e1]);
-            if (use_vresid) {
-                if (is_layer0) {
-                    v0_buf[out_off + e0] = __float2bfloat16(v0a);
-                    v0_buf[out_off + e1] = __float2bfloat16(v0b);
-                } else {
-                    float r0 = __bfloat162float(v0_buf[out_off + e0]);
-                    float r1 = __bfloat162float(v0_buf[out_off + e1]);
-                    v0a = (1.0f - lam) * v0a + lam * r0;
-                    v0b = (1.0f - lam) * v0b + lam * r1;
+                float v0a = __bfloat162float(v_in[e0]), v0b = __bfloat162float(v_in[e1]);
+                if (use_vresid) {
+                    if (is_layer0) {
+                        v0_buf[kv_off + e0] = __float2bfloat16(v0a);
+                        v0_buf[kv_off + e1] = __float2bfloat16(v0b);
+                    } else {
+                        float r0 = __bfloat162float(v0_buf[kv_off + e0]);
+                        float r1 = __bfloat162float(v0_buf[kv_off + e1]);
+                        v0a = (1.0f - lam) * v0a + lam * r0;
+                        v0b = (1.0f - lam) * v0b + lam * r1;
+                    }
                 }
+                v_out[kv_off + e0] = __float2bfloat16(v0a);
+                v_out[kv_off + e1] = __float2bfloat16(v0b);
             }
-            v_out[out_off + e0] = __float2bfloat16(v0a);
-            v_out[out_off + e1] = __float2bfloat16(v0b);
         }
     }
+}
+
+extern "C" void tm_qkv_rope_qknorm_vresid_gqa_fwd(
+    const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
+    __nv_bfloat16* v0_buf, const __nv_bfloat16* v_lam_ptr,
+    const __nv_bfloat16* h_n1, const __nv_bfloat16* v_gate_w,
+    float* q_inv_rms, float* k_inv_rms,
+    int B, int H, int H_kv, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
+) {
+    int total = B * H * T;
+    dim3 blk(32, 8);
+    int grd = (total + 7) / 8;
+    k_qkv_rope_qknorm_vresid_fwd<<<grd, blk, 0, s_stream>>>(
+        qkv, q, k, v, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms, B, H, H_kv, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
+    );
 }
 
 extern "C" void tm_qkv_rope_qknorm_vresid_fwd(
@@ -2082,12 +2117,8 @@ extern "C" void tm_qkv_rope_qknorm_vresid_fwd(
     float* q_inv_rms, float* k_inv_rms,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
-    int total = B * H * T;
-    dim3 blk(32, 8);
-    int grd = (total + 7) / 8;
-    k_qkv_rope_qknorm_vresid_fwd<<<grd, blk, 0, s_stream>>>(
-        qkv, q, k, v, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
-    );
+    tm_qkv_rope_qknorm_vresid_gqa_fwd(qkv, q, k, v, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms,
+                                      B, H, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base);
 }
 
 __global__ void k_qkv_rope_qknorm_vresid_bwd(
@@ -2099,7 +2130,7 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
     const float* __restrict__ q_inv_rms, const float* __restrict__ k_inv_rms,
     __nv_bfloat16* __restrict__ dqkv_out, float* __restrict__ dv0_acc, float* __restrict__ dv_lam_acc,
     float* __restrict__ dv_gate_acc, float* __restrict__ dh_n1_gate_acc,
-    int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
+    int B, int H, int H_kv, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
     int idx_bht = blockIdx.x * blockDim.y + threadIdx.y;
     int total = B * H * T;
@@ -2108,43 +2139,62 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
     int h = (idx_bht / T) % H;
     int b = idx_bht / (H * T);
     int D = H * HD;
+    int KV_D = H_kv * HD;
+    int QKV_D = D + 2 * KV_D;
     int lane = threadIdx.x;
     int pairs_per_lane = (HD / 2) / 32;
     int64_t off = (int64_t)idx_bht * HD;
+    bool has_kv = (h < H_kv);
+    int group = H / H_kv;
+    int64_t kv_idx = (int64_t)(b * H_kv + h) * T + t;
+    int64_t kv_off = kv_idx * HD;
 
     float q_dot = 0.0f, k_dot = 0.0f;
-    float dq_v[4], dk_v[4], qn_v[4], kn_v[4];
+    float dq_v[4], dk_v[4], dv_v[4], qn_v[4], kn_v[4];
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         if (p < pairs_per_lane) {
             int e0 = 2 * (lane + p * 32), e1 = e0 + 1;
             dq_v[2*p]   = __bfloat162float(dq_in[off + e0]);
             dq_v[2*p+1] = __bfloat162float(dq_in[off + e1]);
-            dk_v[2*p]   = __bfloat162float(dk_in[off + e0]);
-            dk_v[2*p+1] = __bfloat162float(dk_in[off + e1]);
             qn_v[2*p]   = __bfloat162float(q_norm[off + e0]);
             qn_v[2*p+1] = __bfloat162float(q_norm[off + e1]);
-            kn_v[2*p]   = __bfloat162float(k_norm[off + e0]);
-            kn_v[2*p+1] = __bfloat162float(k_norm[off + e1]);
             q_dot += dq_v[2*p] * qn_v[2*p] + dq_v[2*p+1] * qn_v[2*p+1];
-            k_dot += dk_v[2*p] * kn_v[2*p] + dk_v[2*p+1] * kn_v[2*p+1];
+            if (has_kv) {
+                float dks0 = 0.0f, dks1 = 0.0f, dvs0 = 0.0f, dvs1 = 0.0f;
+                for (int gi = 0; gi < group; ++gi) {
+                    int qh = h * group + gi;
+                    int64_t qoff = ((int64_t)(b * H + qh) * T + t) * HD;
+                    dks0 += __bfloat162float(dk_in[qoff + e0]);
+                    dks1 += __bfloat162float(dk_in[qoff + e1]);
+                    dvs0 += __bfloat162float(dv_in[qoff + e0]);
+                    dvs1 += __bfloat162float(dv_in[qoff + e1]);
+                }
+                dk_v[2*p] = dks0; dk_v[2*p+1] = dks1;
+                dv_v[2*p] = dvs0; dv_v[2*p+1] = dvs1;
+                kn_v[2*p]   = __bfloat162float(k_norm[kv_off + e0]);
+                kn_v[2*p+1] = __bfloat162float(k_norm[kv_off + e1]);
+                k_dot += dks0 * kn_v[2*p] + dks1 * kn_v[2*p+1];
+            }
         }
     }
     float q_inv = 1.0f, k_inv = 1.0f;
     if (use_qknorm) {
         for (int sh = 16; sh > 0; sh >>= 1) {
             q_dot += __shfl_xor_sync(0xffffffff, q_dot, sh);
-            k_dot += __shfl_xor_sync(0xffffffff, k_dot, sh);
+            if (has_kv) k_dot += __shfl_xor_sync(0xffffffff, k_dot, sh);
         }
         q_inv = q_inv_rms[idx_bht];
-        k_inv = k_inv_rms[idx_bht];
         q_dot /= (float)HD;
-        k_dot /= (float)HD;
+        if (has_kv) {
+            k_inv = k_inv_rms[kv_idx];
+            k_dot /= (float)HD;
+        }
     }
 
     float lam = 0.0f, dlam_local = 0.0f;
     float gx_lane = 0.0f, gw_lane = 0.0f;
-    bool use_gate = (use_vresid && !is_layer0 && v_gate_w != nullptr && h_n1 != nullptr);
+    bool use_gate = (has_kv && use_vresid && !is_layer0 && v_gate_w != nullptr && h_n1 != nullptr);
     if (use_gate) {
         gx_lane = __bfloat162float(h_n1[(int64_t)(b * T + t) * D + lane]);
         gw_lane = __bfloat162float(v_gate_w[h * 33 + lane]);
@@ -2153,57 +2203,57 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
         for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh);
         dot += __bfloat162float(v_gate_w[h * 33 + 32]);
         lam = 1.0f / (1.0f + expf(-dot));
-    } else if (use_vresid && !is_layer0 && v_lam_ptr) {
+    } else if (has_kv && use_vresid && !is_layer0 && v_lam_ptr) {
         float lv = __bfloat162float(*v_lam_ptr);
         lam = 1.0f / (1.0f + expf(-lv));
     }
 
-    const __nv_bfloat16* v_orig = qkv_in + ((int64_t)(b * T + t)) * (3 * D) + 2 * D + h * HD;
-    __nv_bfloat16* drow = dqkv_out + ((int64_t)(b * T + t)) * (3 * D);
+    const __nv_bfloat16* v_orig = has_kv ? (qkv_in + ((int64_t)(b * T + t)) * QKV_D + D + KV_D + h * HD) : nullptr;
+    __nv_bfloat16* drow = dqkv_out + ((int64_t)(b * T + t)) * QKV_D;
     __nv_bfloat16* dq_o = drow + h * HD;
-    __nv_bfloat16* dk_o = drow + D + h * HD;
-    __nv_bfloat16* dv_o = drow + 2 * D + h * HD;
+    __nv_bfloat16* dk_o = has_kv ? (drow + D + h * HD) : nullptr;
+    __nv_bfloat16* dv_o = has_kv ? (drow + D + KV_D + h * HD) : nullptr;
 
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         if (p < pairs_per_lane) {
             int pair_i = lane + p * 32;
             int e0 = 2 * pair_i, e1 = e0 + 1;
-            // QK-Norm pullback (since q_norm = q_rot * q_inv, dx = q_inv * (dy - q_norm * mean(dy * q_norm)))
             float dqr0 = use_qknorm ? (q_inv * (dq_v[2*p]   - qn_v[2*p]   * q_dot)) : dq_v[2*p];
             float dqr1 = use_qknorm ? (q_inv * (dq_v[2*p+1] - qn_v[2*p+1] * q_dot)) : dq_v[2*p+1];
-            float dkr0 = use_qknorm ? (k_inv * (dk_v[2*p]   - kn_v[2*p]   * k_dot)) : dk_v[2*p];
-            float dkr1 = use_qknorm ? (k_inv * (dk_v[2*p+1] - kn_v[2*p+1] * k_dot)) : dk_v[2*p+1];
 
-            // Inverse RoPE
             float inv_freq = powf(rope_base, -((float)e0) / (float)HD);
             float ang = (float)t * inv_freq;
             float cs, sn;
             __sincosf(ang, &sn, &cs);
             dq_o[e0] = __float2bfloat16(dqr0 * cs + dqr1 * sn);
             dq_o[e1] = __float2bfloat16(-dqr0 * sn + dqr1 * cs);
-            dk_o[e0] = __float2bfloat16(dkr0 * cs + dkr1 * sn);
-            dk_o[e1] = __float2bfloat16(-dkr0 * sn + dkr1 * cs);
 
-            // Value Residual pullback
-            float dv0 = __bfloat162float(dv_in[off + e0]);
-            float dv1 = __bfloat162float(dv_in[off + e1]);
-            if (use_vresid) {
-                if (is_layer0) {
-                    dv0 += dv0_acc[off + e0];
-                    dv1 += dv0_acc[off + e1];
-                } else {
-                    float vo0 = __bfloat162float(v_orig[e0]), vo1 = __bfloat162float(v_orig[e1]);
-                    float r0 = __bfloat162float(v0_buf[off + e0]), r1 = __bfloat162float(v0_buf[off + e1]);
-                    dlam_local += dv0 * (r0 - vo0) + dv1 * (r1 - vo1);
-                    atomicAdd(&dv0_acc[off + e0], dv0 * lam);
-                    atomicAdd(&dv0_acc[off + e1], dv1 * lam);
-                    dv0 *= (1.0f - lam);
-                    dv1 *= (1.0f - lam);
+            if (has_kv) {
+                float dkr0 = use_qknorm ? (k_inv * (dk_v[2*p]   - kn_v[2*p]   * k_dot)) : dk_v[2*p];
+                float dkr1 = use_qknorm ? (k_inv * (dk_v[2*p+1] - kn_v[2*p+1] * k_dot)) : dk_v[2*p+1];
+                dk_o[e0] = __float2bfloat16(dkr0 * cs + dkr1 * sn);
+                dk_o[e1] = __float2bfloat16(-dkr0 * sn + dkr1 * cs);
+
+                float dv0 = dv_v[2*p];
+                float dv1 = dv_v[2*p+1];
+                if (use_vresid) {
+                    if (is_layer0) {
+                        dv0 += dv0_acc[kv_off + e0];
+                        dv1 += dv0_acc[kv_off + e1];
+                    } else {
+                        float vo0 = __bfloat162float(v_orig[e0]), vo1 = __bfloat162float(v_orig[e1]);
+                        float r0 = __bfloat162float(v0_buf[kv_off + e0]), r1 = __bfloat162float(v0_buf[kv_off + e1]);
+                        dlam_local += dv0 * (r0 - vo0) + dv1 * (r1 - vo1);
+                        atomicAdd(&dv0_acc[kv_off + e0], dv0 * lam);
+                        atomicAdd(&dv0_acc[kv_off + e1], dv1 * lam);
+                        dv0 *= (1.0f - lam);
+                        dv1 *= (1.0f - lam);
+                    }
                 }
+                dv_o[e0] = __float2bfloat16(dv0);
+                dv_o[e1] = __float2bfloat16(dv1);
             }
-            dv_o[e0] = __float2bfloat16(dv0);
-            dv_o[e1] = __float2bfloat16(dv1);
         }
     }
     if (use_gate) {
@@ -2217,10 +2267,29 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
         if (dh_n1_gate_acc) {
             atomicAdd(&dh_n1_gate_acc[(int64_t)(b * T + t) * 32 + lane], dz * gw_lane);
         }
-    } else if (use_vresid && !is_layer0 && dv_lam_acc) {
+    } else if (has_kv && use_vresid && !is_layer0 && dv_lam_acc) {
         for (int sh = 16; sh > 0; sh >>= 1) dlam_local += __shfl_down_sync(0xffffffff, dlam_local, sh);
         if (lane == 0) atomicAdd(dv_lam_acc, dlam_local * lam * (1.0f - lam));
     }
+}
+
+extern "C" void tm_qkv_rope_qknorm_vresid_gqa_bwd(
+    const __nv_bfloat16* dq, const __nv_bfloat16* dk, const __nv_bfloat16* dv,
+    const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
+    const __nv_bfloat16* qkv_in, const __nv_bfloat16* v0_buf, const __nv_bfloat16* v_lam_ptr,
+    const __nv_bfloat16* h_n1, const __nv_bfloat16* v_gate_w,
+    const float* q_inv_rms, const float* k_inv_rms,
+    __nv_bfloat16* dqkv_out, float* dv0_acc, float* dv_lam_acc,
+    float* dv_gate_acc, float* dh_n1_gate_acc,
+    int B, int H, int H_kv, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
+) {
+    int total = B * H * T;
+    dim3 blk(32, 8);
+    int grd = (total + 7) / 8;
+    k_qkv_rope_qknorm_vresid_bwd<<<grd, blk, 0, s_stream>>>(
+        dq, dk, dv, q_norm, k_norm, qkv_in, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms,
+        dqkv_out, dv0_acc, dv_lam_acc, dv_gate_acc, dh_n1_gate_acc, B, H, H_kv, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
+    );
 }
 
 extern "C" void tm_qkv_rope_qknorm_vresid_bwd(
@@ -2233,12 +2302,9 @@ extern "C" void tm_qkv_rope_qknorm_vresid_bwd(
     float* dv_gate_acc, float* dh_n1_gate_acc,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
-    int total = B * H * T;
-    dim3 blk(32, 8);
-    int grd = (total + 7) / 8;
-    k_qkv_rope_qknorm_vresid_bwd<<<grd, blk, 0, s_stream>>>(
+    tm_qkv_rope_qknorm_vresid_gqa_bwd(
         dq, dk, dv, q_norm, k_norm, qkv_in, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms,
-        dqkv_out, dv0_acc, dv_lam_acc, dv_gate_acc, dh_n1_gate_acc, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
+        dqkv_out, dv0_acc, dv_lam_acc, dv_gate_acc, dh_n1_gate_acc, B, H, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
     );
 }
 
@@ -2385,7 +2451,7 @@ __global__ void k_fa2_fwd_mma(
     const __nv_bfloat16* __restrict__ V,
     __nv_bfloat16* __restrict__ O_btd,
     float* __restrict__ LSE,
-    int B, int H, int T, float scale
+    int B, int H, int H_kv, int T, float scale, int window
 ) {
     constexpr int BR = 64, BC = 32, STR = HD + 8;
     constexpr int K_STEPS = HD / 16;
@@ -2397,13 +2463,15 @@ __global__ void k_fa2_fwd_mma(
     int q_start = blockIdx.x * BR;
     int bh = blockIdx.y;
     int b = bh / H, h = bh % H;
+    int kv_h = h / (H / H_kv);
+    int bh_kv = b * H_kv + kv_h;
     int tid = threadIdx.x;
     int wid = tid >> 5, lane = tid & 31;
     int g = lane >> 2, t = lane & 3;
 
     const __nv_bfloat16* Qbh = Q + (int64_t)bh * T * HD;
-    const __nv_bfloat16* Kbh = K + (int64_t)bh * T * HD;
-    const __nv_bfloat16* Vbh = V + (int64_t)bh * T * HD;
+    const __nv_bfloat16* Kbh = K + (int64_t)bh_kv * T * HD;
+    const __nv_bfloat16* Vbh = V + (int64_t)bh_kv * T * HD;
 
     int q0 = q_start + wid * 16 + g;
     int q1 = q0 + 8;
@@ -2435,11 +2503,12 @@ __global__ void k_fa2_fwd_mma(
     }
     float m0 = -1e30f, m1 = -1e30f, l0 = 0.0f, l1 = 0.0f;
 
+    int j_start = (window > 0 && q_start >= window) ? (((q_start - window + 1) / BC) * BC) : 0;
     int j_end = min(T, q_start + BR);
     constexpr int VECS_PER_ROW = HD / 8; // uint4 = 8 bf16
     constexpr int TOTAL_VECS = BC * VECS_PER_ROW;
 
-    for (int j0 = 0; j0 < j_end; j0 += BC) {
+    for (int j0 = j_start; j0 < j_end; j0 += BC) {
         #pragma unroll
         for (int vi = tid; vi < TOTAL_VECS; vi += 128) {
             int r = vi / VECS_PER_ROW;
@@ -2480,10 +2549,10 @@ __global__ void k_fa2_fwd_mma(
         for (int jn = 0; jn < 4; ++jn) {
             int c0 = j0 + jn * 8 + 2 * t;
             int c1 = c0 + 1;
-            s[jn][0] = (c0 <= q0 && c0 < T && q0 < T) ? (s[jn][0] * scale) : -1e30f;
-            s[jn][1] = (c1 <= q0 && c1 < T && q0 < T) ? (s[jn][1] * scale) : -1e30f;
-            s[jn][2] = (c0 <= q1 && c0 < T && q1 < T) ? (s[jn][2] * scale) : -1e30f;
-            s[jn][3] = (c1 <= q1 && c1 < T && q1 < T) ? (s[jn][3] * scale) : -1e30f;
+            s[jn][0] = (c0 <= q0 && (window <= 0 || q0 - c0 < window) && c0 < T && q0 < T) ? (s[jn][0] * scale) : -1e30f;
+            s[jn][1] = (c1 <= q0 && (window <= 0 || q0 - c1 < window) && c1 < T && q0 < T) ? (s[jn][1] * scale) : -1e30f;
+            s[jn][2] = (c0 <= q1 && (window <= 0 || q1 - c0 < window) && c0 < T && q1 < T) ? (s[jn][2] * scale) : -1e30f;
+            s[jn][3] = (c1 <= q1 && (window <= 0 || q1 - c1 < window) && c1 < T && q1 < T) ? (s[jn][3] * scale) : -1e30f;
             rm0 = fmaxf(rm0, fmaxf(s[jn][0], s[jn][1]));
             rm1 = fmaxf(rm1, fmaxf(s[jn][2], s[jn][3]));
         }
@@ -2574,7 +2643,7 @@ __global__ void k_fa2_bwd_mma(
     float* __restrict__ dQ_f32,
     __nv_bfloat16* __restrict__ dK,
     __nv_bfloat16* __restrict__ dV,
-    int B, int H, int T, float scale
+    int B, int H, int H_kv, int T, float scale, int window
 ) {
     constexpr int BC = 64, BR = 32, STR = HD + 8, DS_STR = 36;
     constexpr int K_STEPS = HD / 16;
@@ -2592,14 +2661,16 @@ __global__ void k_fa2_bwd_mma(
     int j0 = blockIdx.x * BC;
     int bh = blockIdx.y;
     int b = bh / H, h = bh % H;
+    int kv_h = h / (H / H_kv);
+    int bh_kv = b * H_kv + kv_h;
     int D = H * HD;
     int tid = threadIdx.x;
     int wid = tid >> 5, lane = tid & 31;
     int g = lane >> 2, t = lane & 3;
 
     const __nv_bfloat16* Qbh = Q + (int64_t)bh * T * HD;
-    const __nv_bfloat16* Kbh = K + (int64_t)bh * T * HD;
-    const __nv_bfloat16* Vbh = V + (int64_t)bh * T * HD;
+    const __nv_bfloat16* Kbh = K + (int64_t)bh_kv * T * HD;
+    const __nv_bfloat16* Vbh = V + (int64_t)bh_kv * T * HD;
 
     // Load K[j0..j0+BC] and V[j0..j0+BC] once into shared memory!
     constexpr int VECS_PER_ROW = HD / 8;
@@ -2633,9 +2704,10 @@ __global__ void k_fa2_bwd_mma(
     int kv0 = j0 + w_off + g;
     int kv1 = kv0 + 8;
 
-    // Causal lower-triangle skip: only Q rows i >= j0 can attend to KV block j0!
+    // Causal + Sliding-Window skip: only Q rows i in [j0, j0 + BC - 1 + window) can attend to KV block j0!
     int i_start = (j0 / BR) * BR;
-    for (int i0 = i_start; i0 < T; i0 += BR) {
+    int i_end = (window > 0) ? min(T, j0 + BC - 1 + window) : T;
+    for (int i0 = i_start; i0 < i_end; i0 += BR) {
         #pragma unroll
         for (int vi = tid; vi < Q_VECS; vi += 128) {
             int r = vi / VECS_PER_ROW;
@@ -2689,10 +2761,10 @@ __global__ void k_fa2_bwd_mma(
             int qc1 = qc0 + 1;
             int gq0 = i0 + qc0, gq1 = i0 + qc1;
             float lse0 = sLSE[qc0], lse1 = sLSE[qc1];
-            st[qn][0] = (gq0 >= kv0 && gq0 < T && kv0 < T) ? expf(st[qn][0] * scale - lse0) : 0.0f;
-            st[qn][1] = (gq1 >= kv0 && gq1 < T && kv0 < T) ? expf(st[qn][1] * scale - lse1) : 0.0f;
-            st[qn][2] = (gq0 >= kv1 && gq0 < T && kv1 < T) ? expf(st[qn][2] * scale - lse0) : 0.0f;
-            st[qn][3] = (gq1 >= kv1 && gq1 < T && kv1 < T) ? expf(st[qn][3] * scale - lse1) : 0.0f;
+            st[qn][0] = (gq0 >= kv0 && (window <= 0 || gq0 - kv0 < window) && gq0 < T && kv0 < T) ? expf(st[qn][0] * scale - lse0) : 0.0f;
+            st[qn][1] = (gq1 >= kv0 && (window <= 0 || gq1 - kv0 < window) && gq1 < T && kv0 < T) ? expf(st[qn][1] * scale - lse1) : 0.0f;
+            st[qn][2] = (gq0 >= kv1 && (window <= 0 || gq0 - kv1 < window) && gq0 < T && kv1 < T) ? expf(st[qn][2] * scale - lse0) : 0.0f;
+            st[qn][3] = (gq1 >= kv1 && (window <= 0 || gq1 - kv1 < window) && gq1 < T && kv1 < T) ? expf(st[qn][3] * scale - lse1) : 0.0f;
         }
 
         // 3. dV_w[16, HD] += P^T[16, 32] @ sdO[32, HD]
@@ -3003,20 +3075,33 @@ __global__ void k_flash_attn_bwd_D(
     if (threadIdx.x == 0) D_out[idx] = s;
 }
 
-extern "C" void tm_flash_attn_fwd(
+extern "C" void tm_flash_attn_gqa_swa_fwd(
     const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
-    __nv_bfloat16* O_btd, float* LSE, int B, int H, int T, int HD, float scale_mult
+    __nv_bfloat16* O_btd, float* LSE, int B, int H, int H_kv, int T, int HD, float scale_mult, int window
 ) {
     float scale = scale_mult / sqrtf((float)HD);
     if (HD == 64 || HD == 128) {
         dim3 grd((T + 63) / 64, B * H);
         if (HD == 64) {
-            k_fa2_fwd_mma<64><<<grd, 128, 0, s_stream>>>(Q, K, V, O_btd, LSE, B, H, T, scale);
+            k_fa2_fwd_mma<64><<<grd, 128, 0, s_stream>>>(Q, K, V, O_btd, LSE, B, H, H_kv, T, scale, window);
         } else {
-            k_fa2_fwd_mma<128><<<grd, 128, 0, s_stream>>>(Q, K, V, O_btd, LSE, B, H, T, scale);
+            k_fa2_fwd_mma<128><<<grd, 128, 0, s_stream>>>(Q, K, V, O_btd, LSE, B, H, H_kv, T, scale, window);
         }
         return;
     }
+    fprintf(stderr, "tm_flash_attn_gqa_swa_fwd requires HD=64 or 128\n");
+    std::abort();
+}
+
+extern "C" void tm_flash_attn_fwd(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    __nv_bfloat16* O_btd, float* LSE, int B, int H, int T, int HD, float scale_mult
+) {
+    if (HD == 64 || HD == 128) {
+        tm_flash_attn_gqa_swa_fwd(Q, K, V, O_btd, LSE, B, H, H, T, HD, scale_mult, 0);
+        return;
+    }
+    float scale = scale_mult / sqrtf((float)HD);
     // Fallback chunked cuBLAS path for non-64/128 head dims
     int max_bh = std::max(1, (int)((16ULL * 1024ULL * 1024ULL) / ((size_t)T * T)));
     int bc = std::max(1, std::min(B, max_bh / std::max(1, H)));
@@ -3049,12 +3134,12 @@ extern "C" void tm_flash_attn_fwd(
     }
 }
 
-extern "C" void tm_flash_attn_bwd(
+extern "C" void tm_flash_attn_gqa_swa_bwd(
     const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const __nv_bfloat16* O_btd, const __nv_bfloat16* dO_btd,
     const float* LSE, float* D_tmp,
     __nv_bfloat16* dQ, __nv_bfloat16* dK, __nv_bfloat16* dV,
-    int B, int H, int T, int HD, float scale_mult
+    int B, int H, int H_kv, int T, int HD, float scale_mult, int window
 ) {
     float scale = scale_mult / sqrtf((float)HD);
     dim3 blkD(32, 8);
@@ -3067,7 +3152,7 @@ extern "C" void tm_flash_attn_bwd(
         dim3 grd((T + 63) / 64, B * H);
         if (HD == 64) {
             constexpr size_t smem64 = (size_t)(2 * 64 * (64 + 8) + 2 * 32 * (64 + 8) + 64 * 36) * 2 + 64 * 4;
-            k_fa2_bwd_mma<64><<<grd, 128, smem64, s_stream>>>(Q, K, V, dO_btd, LSE, D_tmp, s_attn_dq_f32, dK, dV, B, H, T, scale);
+            k_fa2_bwd_mma<64><<<grd, 128, smem64, s_stream>>>(Q, K, V, dO_btd, LSE, D_tmp, s_attn_dq_f32, dK, dV, B, H, H_kv, T, scale, window);
         } else {
             static bool set128 = false;
             constexpr size_t smem128 = (size_t)(2 * 64 * (128 + 8) + 2 * 32 * (128 + 8) + 64 * 36) * 2 + 64 * 4;
@@ -3075,12 +3160,30 @@ extern "C" void tm_flash_attn_bwd(
                 cudaFuncSetAttribute(k_fa2_bwd_mma<128>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem128);
                 set128 = true;
             }
-            k_fa2_bwd_mma<128><<<grd, 128, smem128, s_stream>>>(Q, K, V, dO_btd, LSE, D_tmp, s_attn_dq_f32, dK, dV, B, H, T, scale);
+            k_fa2_bwd_mma<128><<<grd, 128, smem128, s_stream>>>(Q, K, V, dO_btd, LSE, D_tmp, s_attn_dq_f32, dK, dV, B, H, H_kv, T, scale, window);
         }
         int g = (int)(((tot >> 2) + 255) / 256);
         k_f32_to_bf16_vec<<<g, 256, 0, s_stream>>>(s_attn_dq_f32, dQ, (int64_t)tot);
         return;
     }
+    fprintf(stderr, "tm_flash_attn_gqa_swa_bwd requires HD=64 or 128\n");
+    std::abort();
+}
+
+extern "C" void tm_flash_attn_bwd(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const __nv_bfloat16* O_btd, const __nv_bfloat16* dO_btd,
+    const float* LSE, float* D_tmp,
+    __nv_bfloat16* dQ, __nv_bfloat16* dK, __nv_bfloat16* dV,
+    int B, int H, int T, int HD, float scale_mult
+) {
+    if (HD == 64 || HD == 128) {
+        tm_flash_attn_gqa_swa_bwd(Q, K, V, O_btd, dO_btd, LSE, D_tmp, dQ, dK, dV, B, H, H, T, HD, scale_mult, 0);
+        return;
+    }
+    float scale = scale_mult / sqrtf((float)HD);
+    dim3 blkD(32, 8);
+    k_flash_attn_bwd_D<<<(B * H * T + 7) / 8, blkD, 0, s_stream>>>(O_btd, dO_btd, D_tmp, B, H, T, HD);
 
     int max_bh = std::max(1, (int)((16ULL * 1024ULL * 1024ULL) / ((size_t)T * T)));
     int bc = std::max(1, std::min(B, max_bh / std::max(1, H)));
@@ -3635,10 +3738,18 @@ __global__ void k_ce_chunk_inplace(
     int row = blockIdx.x;
     __nv_bfloat16* lr = logits + (int64_t)row * V;
     int tgt = targets[row];
-    float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
-    bool use_sc = (softcap > 0.0f);
     int V8 = V >> 3;
     uint4* lr8 = reinterpret_cast<uint4*>(lr);
+    if (tgt < 0) {
+        // SFT ignore_index (< 0, e.g. -100): zero dlogits in-place and contribute 0 to loss
+        if (do_bwd) {
+            uint4 z = make_uint4(0, 0, 0, 0);
+            for (int i = threadIdx.x; i < V8; i += blockDim.x) lr8[i] = z;
+        }
+        return;
+    }
+    float inv_sc = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+    bool use_sc = (softcap > 0.0f);
     const uint4* b8 = bias ? reinterpret_cast<const uint4*>(bias) : nullptr;
 
     // Pass 1: single vectorized online-softmax pass (computes BOTH max & exp-sum in 1 HBM read!)
@@ -5304,3 +5415,1367 @@ extern "C" int tm_nvfp4_self_test() {
 }
 
 #endif
+
+// ============================================================================
+// 11. Qwen4 / DeepSeek-Style Engram Conditional Memory Kernels (DRAM & VRAM)
+//     - Multi-head hashed N-gram lookup (Host DRAM or GPU VRAM table, 4.125 B/p)
+//     - Fused RMSNorm context gate: alpha = sigmoid(RMSNorm(h) . RMSNorm(k) / sqrt(d))
+//     - Causal depthwise Conv1D (k=4, dilated) + SiLU + residual add
+//     - Sparse Row-wise Adam with BF16 Philox Stochastic Rounding (VRAM mode)
+// ============================================================================
+
+__global__ void k_engram_gather_vram(
+    const uint32_t* __restrict__ row_ids,      // [n_tok, n_heads]
+    const __nv_bfloat16* __restrict__ table_w, // [n_rows, d_head]
+    __nv_bfloat16* __restrict__ e_mem,         // [n_tok, n_heads * d_head]
+    int n_tok, int n_heads, int d_head
+) {
+    int idx = blockIdx.x; // 0 .. n_tok * n_heads - 1
+    int total = n_tok * n_heads;
+    if (idx >= total) return;
+    uint32_t row = row_ids[idx];
+    const __nv_bfloat16* src = table_w + (size_t)row * (size_t)d_head;
+    __nv_bfloat16* dst = e_mem + (size_t)idx * (size_t)d_head;
+    for (int j = threadIdx.x; j < d_head; j += blockDim.x) {
+        dst[j] = src[j];
+    }
+}
+
+extern "C" void tm_engram_gather_vram(
+    const uint32_t* row_ids, const __nv_bfloat16* table_w, __nv_bfloat16* e_mem,
+    int n_tok, int n_heads, int d_head
+) {
+    int blocks = n_tok * n_heads;
+    if (blocks <= 0) return;
+    int threads = d_head < 256 ? ((d_head + 31) & ~31) : 256;
+    if (threads < 32) threads = 32;
+    k_engram_gather_vram<<<blocks, threads, 0, s_stream>>>(row_ids, table_w, e_mem, n_tok, n_heads, d_head);
+}
+
+__global__ void k_engram_scatter_slots_f32(
+    const uint32_t* __restrict__ slot_ids,     // [n_tok, n_heads]
+    const __nv_bfloat16* __restrict__ de_mem,  // [n_tok, n_heads * d_head]
+    float* __restrict__ grad_slots,            // [max_slots, d_head]
+    int n_tok, int n_heads, int d_head
+) {
+    int idx = blockIdx.x;
+    int total = n_tok * n_heads;
+    if (idx >= total) return;
+    uint32_t slot = slot_ids[idx];
+    const __nv_bfloat16* src = de_mem + (size_t)idx * (size_t)d_head;
+    float* dst = grad_slots + (size_t)slot * (size_t)d_head;
+    for (int j = threadIdx.x; j < d_head; j += blockDim.x) {
+        atomicAdd(&dst[j], __bfloat162float(src[j]));
+    }
+}
+
+extern "C" void tm_engram_scatter_slots_f32(
+    const uint32_t* slot_ids, const __nv_bfloat16* de_mem, float* grad_slots,
+    int n_tok, int n_heads, int d_head
+) {
+    int blocks = n_tok * n_heads;
+    if (blocks <= 0) return;
+    int threads = d_head < 256 ? ((d_head + 31) & ~31) : 256;
+    if (threads < 32) threads = 32;
+    k_engram_scatter_slots_f32<<<blocks, threads, 0, s_stream>>>(slot_ids, de_mem, grad_slots, n_tok, n_heads, d_head);
+}
+
+__global__ void k_engram_sparse_adam_vram(
+    const uint32_t* __restrict__ uniq_rows,    // [n_uniq]
+    const float* __restrict__ grad_slots,      // [n_uniq, d_head]
+    __nv_bfloat16* __restrict__ table_w,       // [n_rows, d_head]
+    __nv_bfloat16* __restrict__ table_m,       // [n_rows, d_head]
+    float* __restrict__ table_v,               // [n_rows] (row-wise 2nd moment)
+    uint32_t* __restrict__ table_step,         // [n_rows] (lazy per-row step)
+    int n_uniq, int d_head,
+    float lr, float beta1, float beta2, float eps, uint32_t seed
+) {
+    int slot = blockIdx.x;
+    if (slot >= n_uniq) return;
+    uint32_t row = uniq_rows[slot];
+    const float* g_row = grad_slots + (size_t)slot * (size_t)d_head;
+
+    float gsq = 0.0f;
+    for (int j = threadIdx.x; j < d_head; j += blockDim.x) {
+        float g = g_row[j];
+        gsq += g * g;
+    }
+    // Warp + block reduction for row-wise mean(g^2)
+    for (int off = 16; off > 0; off >>= 1) gsq += __shfl_down_sync(0xFFFFFFFFu, gsq, off);
+    __shared__ float smem[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) smem[wid] = gsq;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float tot = 0.0f;
+        for (int i = 0; i < nw; ++i) tot += smem[i];
+        uint32_t st = table_step[row] + 1u;
+        table_step[row] = st;
+        float v_new = beta2 * table_v[row] + (1.0f - beta2) * (tot / (float)d_head);
+        table_v[row] = v_new;
+        float inv_m = 1.0f / (1.0f - powf(beta1, (float)st));
+        float inv_v = 1.0f / (1.0f - powf(beta2, (float)st));
+        smem[0] = inv_m;
+        smem[1] = 1.0f / (sqrtf(v_new * inv_v) + eps);
+    }
+    __syncthreads();
+    float inv_m = smem[0];
+    float inv_denom = smem[1];
+    float step_scale = lr * inv_m * inv_denom;
+
+    size_t base = (size_t)row * (size_t)d_head;
+    __nv_bfloat16* w_row = table_w + base;
+    __nv_bfloat16* m_row = table_m + base;
+    for (int j = threadIdx.x; j < d_head; j += blockDim.x) {
+        float g = g_row[j];
+        float m_new = beta1 * __bfloat162float(m_row[j]) + (1.0f - beta1) * g;
+        m_row[j] = __float2bfloat16(m_new);
+        float w_new = __bfloat162float(w_row[j]) - step_scale * m_new;
+        w_row[j] = f32_to_bf16_sr(w_new, seed, (uint32_t)(base + (size_t)j));
+    }
+}
+
+extern "C" void tm_engram_sparse_adam_vram(
+    const uint32_t* uniq_rows, const float* grad_slots,
+    __nv_bfloat16* table_w, __nv_bfloat16* table_m, float* table_v, uint32_t* table_step,
+    int n_uniq, int d_head, float lr, float beta1, float beta2, float eps, uint32_t seed
+) {
+    if (n_uniq <= 0) return;
+    int threads = d_head < 256 ? ((d_head + 31) & ~31) : 256;
+    if (threads < 32) threads = 32;
+    k_engram_sparse_adam_vram<<<n_uniq, threads, 0, s_stream>>>(
+        uniq_rows, grad_slots, table_w, table_m, table_v, table_step,
+        n_uniq, d_head, lr, beta1, beta2, eps, seed
+    );
+}
+
+// Fused Engram Context Gate + Value RMSNorm Forward (1 block = 256 threads per token)
+__global__ void k_engram_gate_fwd(
+    const __nv_bfloat16* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    __nv_bfloat16* __restrict__ v_norm_out,
+    float* __restrict__ alpha_out,
+    float* __restrict__ inv_h_out,
+    float* __restrict__ inv_k_out,
+    float* __restrict__ inv_v_out,
+    float* __restrict__ dot_out,
+    int n_tok, int d
+) {
+    int n = blockIdx.x;
+    if (n >= n_tok) return;
+    const __nv_bfloat16* hp = h_in + (size_t)n * d;
+    const __nv_bfloat16* kp = k_in + (size_t)n * d;
+    const __nv_bfloat16* vp = v_in + (size_t)n * d;
+    __nv_bfloat16* vnp = v_norm_out + (size_t)n * d;
+
+    float sh2 = 0.0f, sk2 = 0.0f, shk = 0.0f, sv2 = 0.0f;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float h = __bfloat162float(hp[j]);
+        float k = __bfloat162float(kp[j]);
+        float v = __bfloat162float(vp[j]);
+        sh2 += h * h;
+        sk2 += k * k;
+        shk += h * k;
+        sv2 += v * v;
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        sh2 += __shfl_down_sync(0xFFFFFFFFu, sh2, off);
+        sk2 += __shfl_down_sync(0xFFFFFFFFu, sk2, off);
+        shk += __shfl_down_sync(0xFFFFFFFFu, shk, off);
+        sv2 += __shfl_down_sync(0xFFFFFFFFu, sv2, off);
+    }
+    __shared__ float s_h2[8], s_k2[8], s_hk[8], s_v2[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { s_h2[wid] = sh2; s_k2[wid] = sk2; s_hk[wid] = shk; s_v2[wid] = sv2; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        int nw = (blockDim.x + 31) >> 5;
+        float th = 0.0f, tk = 0.0f, thk = 0.0f, tv = 0.0f;
+        for (int i = 0; i < nw; ++i) { th += s_h2[i]; tk += s_k2[i]; thk += s_hk[i]; tv += s_v2[i]; }
+        float inv_d = 1.0f / (float)d;
+        float inv_h = rsqrtf(th * inv_d + 1e-6f);
+        float inv_k = rsqrtf(tk * inv_d + 1e-6f);
+        float dot = thk * inv_h * inv_k;
+        float z = dot * rsqrtf((float)d);
+        float alpha = 1.0f / (1.0f + expf(-z));
+        float inv_v = rsqrtf(alpha * alpha * (tv * inv_d) + 1e-6f);
+        alpha_out[n] = alpha;
+        inv_h_out[n] = inv_h;
+        inv_k_out[n] = inv_k;
+        inv_v_out[n] = inv_v;
+        dot_out[n] = dot;
+        s_h2[0] = alpha * inv_v;
+    }
+    __syncthreads();
+    float scale_v = s_h2[0];
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        vnp[j] = __float2bfloat16(__bfloat162float(vp[j]) * scale_v);
+    }
+}
+
+extern "C" void tm_engram_gate_fwd(
+    const __nv_bfloat16* h_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    __nv_bfloat16* v_norm_out, float* alpha_out, float* inv_h_out, float* inv_k_out,
+    float* inv_v_out, float* dot_out, int n_tok, int d
+) {
+    if (n_tok <= 0) return;
+    k_engram_gate_fwd<<<n_tok, 256, 0, s_stream>>>(
+        h_in, k_in, v_in, v_norm_out, alpha_out, inv_h_out, inv_k_out, inv_v_out, dot_out, n_tok, d
+    );
+}
+
+// Causal Depthwise Conv1D (ksz <= 8, dilated) + SiLU + Residual Add Forward
+__global__ void k_engram_conv_fwd(
+    const __nv_bfloat16* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const float* __restrict__ alpha,
+    const __nv_bfloat16* __restrict__ v_norm,
+    const __nv_bfloat16* __restrict__ w_conv, // [ksz, d]
+    __nv_bfloat16* __restrict__ c_out,
+    __nv_bfloat16* __restrict__ h_out,
+    int b, int t, int d, int ksz, int dil
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b * t * d;
+    if (idx >= total) return;
+    int j = (int)(idx % d);
+    int n = (int)(idx / d);
+    int ti = n % t;
+    int bi = n / t;
+
+    float c = 0.0f;
+    for (int m = 0; m < ksz; ++m) {
+        int src_t = ti - m * dil;
+        if (src_t >= 0) {
+            int64_t src_idx = ((int64_t)bi * t + src_t) * d + j;
+            c += __bfloat162float(w_conv[m * d + j]) * __bfloat162float(v_norm[src_idx]);
+        }
+    }
+    c_out[idx] = __float2bfloat16(c);
+    float sig = 1.0f / (1.0f + expf(-c));
+    float silu = c * sig;
+    float res = __bfloat162float(h_in[idx]) + alpha[n] * __bfloat162float(v_in[idx]) + silu;
+    h_out[idx] = __float2bfloat16(res);
+}
+
+extern "C" void tm_engram_conv_fwd(
+    const __nv_bfloat16* h_in, const __nv_bfloat16* v_in, const float* alpha,
+    const __nv_bfloat16* v_norm, const __nv_bfloat16* w_conv,
+    __nv_bfloat16* c_out, __nv_bfloat16* h_out,
+    int b, int t, int d, int ksz, int dil
+) {
+    int64_t total = (int64_t)b * t * d;
+    if (total <= 0) return;
+    int g = (int)((total + 255) / 256);
+    k_engram_conv_fwd<<<g, 256, 0, s_stream>>>(h_in, v_in, alpha, v_norm, w_conv, c_out, h_out, b, t, d, ksz, dil);
+}
+
+// Causal Depthwise Conv1D Backward: Part 1 -> dv_norm (zero atomics!)
+__global__ void k_engram_conv_bwd_dx(
+    const __nv_bfloat16* __restrict__ dh_out,
+    const __nv_bfloat16* __restrict__ c_out,
+    const __nv_bfloat16* __restrict__ w_conv,
+    __nv_bfloat16* __restrict__ dv_norm_out,
+    int b, int t, int d, int ksz, int dil
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int64_t total = (int64_t)b * t * d;
+    if (idx >= total) return;
+    int j = (int)(idx % d);
+    int n = (int)(idx / d);
+    int ti = n % t;
+    int bi = n / t;
+
+    float acc = 0.0f;
+    for (int m = 0; m < ksz; ++m) {
+        int dst_t = ti + m * dil;
+        if (dst_t < t) {
+            int64_t dst_idx = ((int64_t)bi * t + dst_t) * d + j;
+            float c = __bfloat162float(c_out[dst_idx]);
+            float sig = 1.0f / (1.0f + expf(-c));
+            float dsilu = sig * (1.0f + c * (1.0f - sig));
+            float ds = __bfloat162float(dh_out[dst_idx]) * dsilu;
+            acc += ds * __bfloat162float(w_conv[m * d + j]);
+        }
+    }
+    dv_norm_out[idx] = __float2bfloat16(acc);
+}
+
+// Causal Depthwise Conv1D Backward: Part 2 -> dw_conv_acc (1 block per channel j, zero atomics!)
+__global__ void k_engram_conv_bwd_dw(
+    const __nv_bfloat16* __restrict__ dh_out,
+    const __nv_bfloat16* __restrict__ c_out,
+    const __nv_bfloat16* __restrict__ v_norm,
+    float* __restrict__ dw_conv_acc,
+    int b, int t, int d, int ksz, int dil
+) {
+    int j = blockIdx.x;
+    if (j >= d) return;
+    float acc[8];
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+
+    int n_tok = b * t;
+    for (int n = threadIdx.x; n < n_tok; n += blockDim.x) {
+        int ti = n % t;
+        int bi = n / t;
+        int64_t idx = (int64_t)n * d + j;
+        float c = __bfloat162float(c_out[idx]);
+        float sig = 1.0f / (1.0f + expf(-c));
+        float dsilu = sig * (1.0f + c * (1.0f - sig));
+        float ds = __bfloat162float(dh_out[idx]) * dsilu;
+        for (int m = 0; m < ksz; ++m) {
+            int src_t = ti - m * dil;
+            if (src_t >= 0) {
+                int64_t src_idx = ((int64_t)bi * t + src_t) * d + j;
+                acc[m] += ds * __bfloat162float(v_norm[src_idx]);
+            }
+        }
+    }
+    __shared__ float smem[8][8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    for (int m = 0; m < ksz; ++m) {
+        float val = acc[m];
+        for (int off = 16; off > 0; off >>= 1) val += __shfl_down_sync(0xFFFFFFFFu, val, off);
+        if (lane == 0) smem[m][wid] = val;
+    }
+    __syncthreads();
+    if (threadIdx.x < ksz) {
+        int m = threadIdx.x;
+        int nw = (blockDim.x + 31) >> 5;
+        float tot = 0.0f;
+        for (int i = 0; i < nw; ++i) tot += smem[m][i];
+        dw_conv_acc[m * d + j] += tot;
+    }
+}
+
+extern "C" void tm_engram_conv_bwd(
+    const __nv_bfloat16* dh_out, const __nv_bfloat16* c_out,
+    const __nv_bfloat16* v_norm, const __nv_bfloat16* w_conv,
+    __nv_bfloat16* dv_norm_out, float* dw_conv_acc,
+    int b, int t, int d, int ksz, int dil
+) {
+    int64_t total = (int64_t)b * t * d;
+    if (total <= 0) return;
+    int g = (int)((total + 255) / 256);
+    k_engram_conv_bwd_dx<<<g, 256, 0, s_stream>>>(dh_out, c_out, w_conv, dv_norm_out, b, t, d, ksz, dil);
+    k_engram_conv_bwd_dw<<<d, 256, 0, s_stream>>>(dh_out, c_out, v_norm, dw_conv_acc, b, t, d, ksz, dil);
+}
+
+// Fused Engram Gate + Value RMSNorm Backward (safe for dh_in_out == dh_out in-place!)
+__global__ void k_engram_gate_bwd(
+    const __nv_bfloat16* __restrict__ dh_out,
+    const __nv_bfloat16* __restrict__ dv_norm,
+    const __nv_bfloat16* __restrict__ h_in,
+    const __nv_bfloat16* __restrict__ k_in,
+    const __nv_bfloat16* __restrict__ v_in,
+    const __nv_bfloat16* __restrict__ v_norm,
+    const float* __restrict__ alpha_buf,
+    const float* __restrict__ inv_h_buf,
+    const float* __restrict__ inv_k_buf,
+    const float* __restrict__ inv_v_buf,
+    const float* __restrict__ dot_buf,
+    __nv_bfloat16* __restrict__ dh_in_out,
+    __nv_bfloat16* __restrict__ dk_out,
+    __nv_bfloat16* __restrict__ dv_out,
+    int n_tok, int d
+) {
+    int n = blockIdx.x;
+    if (n >= n_tok) return;
+    size_t off_n = (size_t)n * d;
+    const __nv_bfloat16* dhop = dh_out + off_n;
+    const __nv_bfloat16* dvnp = dv_norm + off_n;
+    const __nv_bfloat16* hp   = h_in + off_n;
+    const __nv_bfloat16* kp   = k_in + off_n;
+    const __nv_bfloat16* vp   = v_in + off_n;
+    const __nv_bfloat16* vnp  = v_norm + off_n;
+    __nv_bfloat16* dhip = dh_in_out + off_n;
+    __nv_bfloat16* dkp  = dk_out + off_n;
+    __nv_bfloat16* dvp  = dv_out + off_n;
+
+    float alpha = alpha_buf[n];
+    float inv_h = inv_h_buf[n];
+    float inv_k = inv_k_buf[n];
+    float inv_v = inv_v_buf[n];
+    float dot   = dot_buf[n];
+    float inv_d = 1.0f / (float)d;
+
+    __shared__ float smem[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    int nw = (blockDim.x + 31) >> 5;
+
+    // Pass 1: dot_vn = sum_j dv_norm[j] * v_norm[j]
+    float dvn = 0.0f;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        dvn += __bfloat162float(dvnp[j]) * __bfloat162float(vnp[j]);
+    }
+    for (int o = 16; o > 0; o >>= 1) dvn += __shfl_down_sync(0xFFFFFFFFu, dvn, o);
+    if (lane == 0) smem[wid] = dvn;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < nw; ++i) tot += smem[i];
+        smem[0] = tot * inv_d;
+    }
+    __syncthreads();
+    float dot_vn_over_d = smem[0];
+
+    // Pass 2: dalpha = sum_j dv_tilde[j] * v[j]
+    float da = 0.0f;
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float dv_t = __bfloat162float(dhop[j]) + inv_v * (__bfloat162float(dvnp[j]) - __bfloat162float(vnp[j]) * dot_vn_over_d);
+        da += dv_t * __bfloat162float(vp[j]);
+    }
+    for (int o = 16; o > 0; o >>= 1) da += __shfl_down_sync(0xFFFFFFFFu, da, o);
+    if (lane == 0) smem[wid] = da;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < nw; ++i) tot += smem[i];
+        float dz = tot * alpha * (1.0f - alpha);
+        smem[0] = dz * rsqrtf((float)d); // ddot
+    }
+    __syncthreads();
+    float ddot = smem[0];
+    float dot_over_d = dot * inv_d;
+
+    // Pass 3: write dv, dk, dh_in (safe even if dhip == dhop!)
+    for (int j = threadIdx.x; j < d; j += blockDim.x) {
+        float dho = __bfloat162float(dhop[j]);
+        float dv_t = dho + inv_v * (__bfloat162float(dvnp[j]) - __bfloat162float(vnp[j]) * dot_vn_over_d);
+        dvp[j] = __float2bfloat16(alpha * dv_t);
+        float h_hat = __bfloat162float(hp[j]) * inv_h;
+        float k_hat = __bfloat162float(kp[j]) * inv_k;
+        float dh_gate = inv_h * ddot * (k_hat - h_hat * dot_over_d);
+        float dk_val  = inv_k * ddot * (h_hat - k_hat * dot_over_d);
+        dhip[j] = __float2bfloat16(dho + dh_gate);
+        dkp[j]  = __float2bfloat16(dk_val);
+    }
+}
+
+extern "C" void tm_engram_gate_bwd(
+    const __nv_bfloat16* dh_out, const __nv_bfloat16* dv_norm,
+    const __nv_bfloat16* h_in, const __nv_bfloat16* k_in, const __nv_bfloat16* v_in,
+    const __nv_bfloat16* v_norm,
+    const float* alpha_buf, const float* inv_h_buf, const float* inv_k_buf,
+    const float* inv_v_buf, const float* dot_buf,
+    __nv_bfloat16* dh_in_out, __nv_bfloat16* dk_out, __nv_bfloat16* dv_out,
+    int n_tok, int d
+) {
+    if (n_tok <= 0) return;
+    k_engram_gate_bwd<<<n_tok, 256, 0, s_stream>>>(
+        dh_out, dv_norm, h_in, k_in, v_in, v_norm,
+        alpha_buf, inv_h_buf, inv_k_buf, inv_v_buf, dot_buf,
+        dh_in_out, dk_out, dv_out, n_tok, d
+    );
+}
+
+// Self-Test #10: Exact Finite-Difference Gradient Check on Engram Gate+Conv + Sparse VRAM Adam SR
+extern "C" int tm_engram_self_test() {
+    const int B = 2, T = 16, D = 64, N = B * T, KSZ = 4, DIL = 3;
+    const size_t ND = (size_t)N * D, WD = (size_t)KSZ * D;
+    auto gen = [](int idx, float scale) -> float {
+        uint32_t h = (uint32_t)idx * 747796405u + 2891336453u;
+        h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+        h = (h >> 22u) ^ h;
+        return (((float)(h & 0xFFFFu) / 32768.0f) - 1.0f) * scale;
+    };
+    std::vector<float> fh(ND), fk(ND), fv(ND), fw(WD), fg(ND);
+    std::vector<float> uh(ND), uk(ND), uv(ND), uw(WD);
+    for (size_t i = 0; i < ND; ++i) {
+        fh[i] = gen((int)i + 1, 0.7f);
+        fk[i] = gen((int)i + 10001, 0.7f);
+        fv[i] = gen((int)i + 20001, 0.7f);
+        fg[i] = gen((int)i + 30001, 0.5f);
+        uh[i] = gen((int)i + 40001, 0.5f);
+        uk[i] = gen((int)i + 50001, 0.5f);
+        uv[i] = gen((int)i + 60001, 0.5f);
+    }
+    for (size_t i = 0; i < WD; ++i) {
+        fw[i] = gen((int)i + 70001, 0.4f);
+        uw[i] = gen((int)i + 80001, 0.5f);
+    }
+    auto to_bf16 = [](const std::vector<float>& src) {
+        std::vector<__nv_bfloat16> out(src.size());
+        for (size_t i = 0; i < src.size(); ++i) out[i] = __float2bfloat16(src[i]);
+        return out;
+    };
+
+    __nv_bfloat16 *d_h, *d_k, *d_v, *d_w, *d_vn, *d_co, *d_ho, *d_go, *d_dvn, *d_dh, *d_dk, *d_dv;
+    float *d_al, *d_ih, *d_ik, *d_iv, *d_dot, *d_dw;
+    cudaMalloc(&d_h, ND * 2); cudaMalloc(&d_k, ND * 2); cudaMalloc(&d_v, ND * 2); cudaMalloc(&d_w, WD * 2);
+    cudaMalloc(&d_vn, ND * 2); cudaMalloc(&d_co, ND * 2); cudaMalloc(&d_ho, ND * 2); cudaMalloc(&d_go, ND * 2);
+    cudaMalloc(&d_dvn, ND * 2); cudaMalloc(&d_dh, ND * 2); cudaMalloc(&d_dk, ND * 2); cudaMalloc(&d_dv, ND * 2);
+    cudaMalloc(&d_al, N * 4); cudaMalloc(&d_ih, N * 4); cudaMalloc(&d_ik, N * 4);
+    cudaMalloc(&d_iv, N * 4); cudaMalloc(&d_dot, N * 4); cudaMalloc(&d_dw, WD * 4);
+
+    auto run_loss = [&](const std::vector<float>& vh, const std::vector<float>& vk,
+                        const std::vector<float>& vv, const std::vector<float>& vw) -> double {
+        auto bh = to_bf16(vh), bk = to_bf16(vk), bv = to_bf16(vv), bw = to_bf16(vw);
+        cudaMemcpyAsync(d_h, bh.data(), ND * 2, cudaMemcpyHostToDevice, s_stream);
+        cudaMemcpyAsync(d_k, bk.data(), ND * 2, cudaMemcpyHostToDevice, s_stream);
+        cudaMemcpyAsync(d_v, bv.data(), ND * 2, cudaMemcpyHostToDevice, s_stream);
+        cudaMemcpyAsync(d_w, bw.data(), WD * 2, cudaMemcpyHostToDevice, s_stream);
+        tm_engram_gate_fwd(d_h, d_k, d_v, d_vn, d_al, d_ih, d_ik, d_iv, d_dot, N, D);
+        tm_engram_conv_fwd(d_h, d_v, d_al, d_vn, d_w, d_co, d_ho, B, T, D, KSZ, DIL);
+        std::vector<__nv_bfloat16> ho(ND);
+        cudaMemcpyAsync(ho.data(), d_ho, ND * 2, cudaMemcpyDeviceToHost, s_stream);
+        cudaStreamSynchronize(s_stream);
+        double loss = 0.0;
+        for (size_t i = 0; i < ND; ++i) loss += (double)__bfloat162float(ho[i]) * (double)fg[i];
+        return loss;
+    };
+
+    // Forward + Backward on base inputs (in-place dh_in_out == dh_out test too!)
+    (void)run_loss(fh, fk, fv, fw);
+    auto bg = to_bf16(fg);
+    cudaMemcpyAsync(d_go, bg.data(), ND * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemcpyAsync(d_dh, bg.data(), ND * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemsetAsync(d_dw, 0, WD * 4, s_stream);
+    tm_engram_conv_bwd(d_dh, d_co, d_vn, d_w, d_dvn, d_dw, B, T, D, KSZ, DIL);
+    tm_engram_gate_bwd(d_dh, d_dvn, d_h, d_k, d_v, d_vn, d_al, d_ih, d_ik, d_iv, d_dot, d_dh, d_dk, d_dv, N, D);
+    std::vector<__nv_bfloat16> h_dh(ND), h_dk(ND), h_dv(ND);
+    std::vector<float> h_dw(WD);
+    cudaMemcpyAsync(h_dh.data(), d_dh, ND * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_dk.data(), d_dk, ND * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_dv.data(), d_dv, ND * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_dw.data(), d_dw, WD * 4, cudaMemcpyDeviceToHost, s_stream);
+    cudaStreamSynchronize(s_stream);
+
+    // Exact FP64 CPU reference (verified via FP64 central finite-diff eps=1e-6!) on exact BF16-quantized inputs
+    auto bf_f64 = [](float x) -> double { return (double)__bfloat162float(__float2bfloat16(x)); };
+    std::vector<double> qh(ND), qk(ND), qv(ND), qw(WD), qg(ND);
+    for (size_t i = 0; i < ND; ++i) { qh[i] = bf_f64(fh[i]); qk[i] = bf_f64(fk[i]); qv[i] = bf_f64(fv[i]); qg[i] = bf_f64(fg[i]); }
+    for (size_t i = 0; i < WD; ++i) { qw[i] = bf_f64(fw[i]); }
+
+    auto cpu_loss_f64 = [&](const std::vector<double>& vh, const std::vector<double>& vk,
+                            const std::vector<double>& vv, const std::vector<double>& vw) -> double {
+        std::vector<double> vn(ND), al(N);
+        for (int n = 0; n < N; ++n) {
+            double sh2 = 0, sk2 = 0, shk = 0, sv2 = 0;
+            for (int j = 0; j < D; ++j) {
+                double h = vh[n * D + j], k = vk[n * D + j], v = vv[n * D + j];
+                sh2 += h * h; sk2 += k * k; shk += h * k; sv2 += v * v;
+            }
+            double ih = 1.0 / sqrt(sh2 / D + 1e-6);
+            double ik = 1.0 / sqrt(sk2 / D + 1e-6);
+            double dot = shk * ih * ik;
+            double a = 1.0 / (1.0 + exp(-dot / sqrt((double)D)));
+            double iv = 1.0 / sqrt(a * a * (sv2 / D) + 1e-6);
+            al[n] = a;
+            for (int j = 0; j < D; ++j) vn[n * D + j] = vv[n * D + j] * a * iv;
+        }
+        double loss = 0.0;
+        for (int bi = 0; bi < B; ++bi) {
+            for (int ti = 0; ti < T; ++ti) {
+                int n = bi * T + ti;
+                for (int j = 0; j < D; ++j) {
+                    double c = 0.0;
+                    for (int m = 0; m < KSZ; ++m) {
+                        int st = ti - m * DIL;
+                        if (st >= 0) c += vw[m * D + j] * vn[(bi * T + st) * D + j];
+                    }
+                    double silu = c / (1.0 + exp(-c));
+                    double ho = vh[n * D + j] + al[n] * vv[n * D + j] + silu;
+                    loss += ho * qg[n * D + j];
+                }
+            }
+        }
+        return loss;
+    };
+
+    auto dot_bf = [](const std::vector<__nv_bfloat16>& g, const std::vector<float>& u) {
+        double s = 0.0; for (size_t i = 0; i < g.size(); ++i) s += (double)__bfloat162float(g[i]) * (double)u[i]; return s;
+    };
+    auto dot_f = [](const std::vector<float>& g, const std::vector<float>& u) {
+        double s = 0.0; for (size_t i = 0; i < g.size(); ++i) s += (double)g[i] * (double)u[i]; return s;
+    };
+    auto perturb_d = [](const std::vector<double>& x, const std::vector<float>& u, double eps) {
+        std::vector<double> o(x.size());
+        for (size_t i = 0; i < x.size(); ++i) o[i] = x[i] + eps * (double)u[i];
+        return o;
+    };
+    const double EPS = 1e-6;
+    double fd_h = (cpu_loss_f64(perturb_d(qh, uh, EPS), qk, qv, qw) - cpu_loss_f64(perturb_d(qh, uh, -EPS), qk, qv, qw)) / (2.0 * EPS);
+    double fd_k = (cpu_loss_f64(qh, perturb_d(qk, uk, EPS), qv, qw) - cpu_loss_f64(qh, perturb_d(qk, uk, -EPS), qv, qw)) / (2.0 * EPS);
+    double fd_v = (cpu_loss_f64(qh, qk, perturb_d(qv, uv, EPS), qw) - cpu_loss_f64(qh, qk, perturb_d(qv, uv, -EPS), qw)) / (2.0 * EPS);
+    double fd_w = (cpu_loss_f64(qh, qk, qv, perturb_d(qw, uw, EPS)) - cpu_loss_f64(qh, qk, qv, perturb_d(qw, uw, -EPS))) / (2.0 * EPS);
+
+    double an_h = dot_bf(h_dh, uh), an_k = dot_bf(h_dk, uk), an_v = dot_bf(h_dv, uv), an_w = dot_f(h_dw, uw);
+    auto rel = [](double a, double b) { return fabs(a - b) / std::max(1e-6, std::max(fabs(a), fabs(b))); };
+    double eh = rel(an_h, fd_h), ek = rel(an_k, fd_k), ev = rel(an_v, fd_v), ew = rel(an_w, fd_w);
+
+    cudaFree(d_h); cudaFree(d_k); cudaFree(d_v); cudaFree(d_w);
+    cudaFree(d_vn); cudaFree(d_co); cudaFree(d_ho); cudaFree(d_go);
+    cudaFree(d_dvn); cudaFree(d_dh); cudaFree(d_dk); cudaFree(d_dv);
+    cudaFree(d_al); cudaFree(d_ih); cudaFree(d_ik); cudaFree(d_iv); cudaFree(d_dot); cudaFree(d_dw);
+
+    // 10b. VRAM Sparse Row-Adam BF16-SR unbiasedness check (256 rows x 64 dim = 16384 elems, 20 tiny steps)
+    const int NR = 256, DH = 64;
+    __nv_bfloat16 *d_tw, *d_tm;
+    float *d_tv, *d_gs;
+    uint32_t *d_ts, *d_ur;
+    cudaMalloc(&d_tw, (size_t)NR * DH * 2);
+    cudaMalloc(&d_tm, (size_t)NR * DH * 2);
+    cudaMalloc(&d_tv, (size_t)NR * 4);
+    cudaMalloc(&d_ts, (size_t)NR * 4);
+    cudaMalloc(&d_ur, (size_t)NR * 4);
+    cudaMalloc(&d_gs, (size_t)NR * DH * 4);
+    std::vector<__nv_bfloat16> init_w(NR * DH, __float2bfloat16(1.0f));
+    std::vector<float> init_g(NR * DH, 1.0f);
+    std::vector<uint32_t> urows(NR);
+    for (int i = 0; i < NR; ++i) urows[i] = (uint32_t)i;
+    cudaMemcpyAsync(d_tw, init_w.data(), (size_t)NR * DH * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemsetAsync(d_tm, 0, (size_t)NR * DH * 2, s_stream);
+    cudaMemsetAsync(d_tv, 0, (size_t)NR * 4, s_stream);
+    cudaMemsetAsync(d_ts, 0, (size_t)NR * 4, s_stream);
+    cudaMemcpyAsync(d_ur, urows.data(), (size_t)NR * 4, cudaMemcpyHostToDevice, s_stream);
+    cudaMemcpyAsync(d_gs, init_g.data(), (size_t)NR * DH * 4, cudaMemcpyHostToDevice, s_stream);
+    for (int s = 0; s < 20; ++s) {
+        tm_engram_sparse_adam_vram(d_ur, d_gs, d_tw, d_tm, d_tv, d_ts, NR, DH, 2e-4f, 0.9f, 0.99f, 1e-8f, 0xCAFEu + (uint32_t)s * 0x9E3779B9u);
+    }
+    std::vector<__nv_bfloat16> out_w(NR * DH);
+    cudaMemcpyAsync(out_w.data(), d_tw, (size_t)NR * DH * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaStreamSynchronize(s_stream);
+    double mean_w = 0.0;
+    for (size_t i = 0; i < out_w.size(); ++i) mean_w += (double)__bfloat162float(out_w[i]);
+    mean_w /= (double)out_w.size();
+    cudaFree(d_tw); cudaFree(d_tm); cudaFree(d_tv); cudaFree(d_ts); cudaFree(d_ur); cudaFree(d_gs);
+
+    if (eh > 0.03 || ek > 0.03 || ev > 0.03 || ew > 0.03 || fabs(mean_w - 0.996) > 0.002) {
+        fprintf(stderr, "  [FAIL] 10. Engram Gate+Conv FD & Sparse Adam SR: rel=(h=%.4f,k=%.4f,v=%.4f,w=%.4f) sr_mean=%.5f\n",
+                eh, ek, ev, ew, mean_w);
+        return 1;
+    }
+    printf("  [PASS] 10. Engram Gate+Conv FD & Sparse Adam SR: rel_err=(h=%.4f,k=%.4f,v=%.4f,w=%.4f) sr_mean=%.5f (exp 0.99600)\n",
+           eh, ek, ev, ew, mean_w);
+    return 0;
+}
+
+// ============================================================================
+// Frontier Architecture Extensions:
+//   A) Causal KV Short-Conv (Inkling-2 / Qwen3.5 k_sconv + v_sconv)
+// ============================================================================
+__global__ void k_qkv_extract_kv(
+    const __nv_bfloat16* __restrict__ qkv,   // [B*T, D + 2*kv_d]
+    __nv_bfloat16* __restrict__ kv_out,      // [B*T, 2*kv_d]
+    int n_tok, int d, int kv_d
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int two_kv = 2 * kv_d;
+    int64_t total = (int64_t)n_tok * two_kv;
+    if (idx >= total) return;
+    int c = (int)(idx % two_kv);
+    int n = (int)(idx / two_kv);
+    int qkv_stride = d + two_kv;
+    kv_out[idx] = qkv[(int64_t)n * qkv_stride + d + c];
+}
+
+__global__ void k_qkv_sconv_apply(
+    const __nv_bfloat16* __restrict__ kv_raw, // [B, T, 2*kv_d]
+    const __nv_bfloat16* __restrict__ w_k,    // [ksz, kv_d]
+    const __nv_bfloat16* __restrict__ w_v,    // [ksz, kv_d]
+    __nv_bfloat16* __restrict__ qkv,          // [B, T, D + 2*kv_d]
+    int b, int t, int d, int kv_d, int ksz
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int two_kv = 2 * kv_d;
+    int64_t total = (int64_t)b * t * two_kv;
+    if (idx >= total) return;
+    int c = (int)(idx % two_kv);
+    int n = (int)(idx / two_kv);
+    int ti = n % t;
+    int bi = n / t;
+    int is_v = (c >= kv_d);
+    int cc = is_v ? (c - kv_d) : c;
+    const __nv_bfloat16* w = is_v ? w_v : w_k;
+
+    float acc = 0.0f;
+    for (int m = 0; m < ksz; ++m) {
+        int st = ti - m;
+        if (st >= 0) {
+            int64_t sidx = ((int64_t)bi * t + st) * two_kv + c;
+            acc += __bfloat162float(w[m * kv_d + cc]) * __bfloat162float(kv_raw[sidx]);
+        }
+    }
+    int qkv_stride = d + two_kv;
+    qkv[(int64_t)n * qkv_stride + d + c] = __float2bfloat16(acc);
+}
+
+__global__ void k_qkv_sconv_bwd_dx(
+    const __nv_bfloat16* __restrict__ dkv_conv, // [B, T, 2*kv_d]
+    const __nv_bfloat16* __restrict__ w_k,      // [ksz, kv_d]
+    const __nv_bfloat16* __restrict__ w_v,      // [ksz, kv_d]
+    __nv_bfloat16* __restrict__ dqkv,           // [B, T, D + 2*kv_d]
+    int b, int t, int d, int kv_d, int ksz
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int two_kv = 2 * kv_d;
+    int64_t total = (int64_t)b * t * two_kv;
+    if (idx >= total) return;
+    int c = (int)(idx % two_kv);
+    int n = (int)(idx / two_kv);
+    int ti = n % t;
+    int bi = n / t;
+    int is_v = (c >= kv_d);
+    int cc = is_v ? (c - kv_d) : c;
+    const __nv_bfloat16* w = is_v ? w_v : w_k;
+
+    float acc = 0.0f;
+    for (int m = 0; m < ksz; ++m) {
+        int dt = ti + m;
+        if (dt < t) {
+            int64_t didx = ((int64_t)bi * t + dt) * two_kv + c;
+            acc += __bfloat162float(w[m * kv_d + cc]) * __bfloat162float(dkv_conv[didx]);
+        }
+    }
+    int qkv_stride = d + two_kv;
+    dqkv[(int64_t)n * qkv_stride + d + c] = __float2bfloat16(acc);
+}
+
+__global__ void k_qkv_sconv_bwd_dw(
+    const __nv_bfloat16* __restrict__ dkv_conv, // [B, T, 2*kv_d]
+    const __nv_bfloat16* __restrict__ kv_raw,   // [B, T, 2*kv_d]
+    float* __restrict__ g_wk,                   // [ksz, kv_d]
+    float* __restrict__ g_wv,                   // [ksz, kv_d]
+    int b, int t, int kv_d, int ksz
+) {
+    // 1 block per (c in 0..2*kv_d, m in 0..ksz) -> zero atomics!
+    int two_kv = 2 * kv_d;
+    int bid = blockIdx.x;
+    int c = bid % two_kv;
+    int m = bid / two_kv;
+    if (m >= ksz) return;
+    int n_tok = b * t;
+    float sum = 0.0f;
+    for (int n = threadIdx.x; n < n_tok; n += blockDim.x) {
+        int ti = n % t;
+        int st = ti - m;
+        if (st >= 0) {
+            int bi = n / t;
+            int64_t y_idx = (int64_t)n * two_kv + c;
+            int64_t x_idx = ((int64_t)bi * t + st) * two_kv + c;
+            sum += __bfloat162float(dkv_conv[y_idx]) * __bfloat162float(kv_raw[x_idx]);
+        }
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) sum += __shfl_down_sync(0xffffffff, sum, sh);
+    __shared__ float sm[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) sm[wid] = sum;
+    __syncthreads();
+    if (wid == 0) {
+        float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+        if (lane == 0) {
+            if (c < kv_d) g_wk[m * kv_d + c] += v;
+            else          g_wv[m * kv_d + (c - kv_d)] += v;
+        }
+    }
+}
+
+extern "C" void tm_qkv_sconv_fwd(
+    __nv_bfloat16* qkv, __nv_bfloat16* kv_raw,
+    const __nv_bfloat16* w_k, const __nv_bfloat16* w_v,
+    int b, int t, int d, int kv_d, int ksz
+) {
+    int n_tok = b * t;
+    int64_t total = (int64_t)n_tok * 2 * kv_d;
+    int g = (int)((total + 255) / 256);
+    k_qkv_extract_kv<<<g, 256, 0, s_stream>>>(qkv, kv_raw, n_tok, d, kv_d);
+    k_qkv_sconv_apply<<<g, 256, 0, s_stream>>>(kv_raw, w_k, w_v, qkv, b, t, d, kv_d, ksz);
+}
+
+extern "C" void tm_qkv_sconv_bwd(
+    __nv_bfloat16* dqkv, const __nv_bfloat16* kv_raw,
+    const __nv_bfloat16* w_k, const __nv_bfloat16* w_v,
+    float* g_wk, float* g_wv, __nv_bfloat16* tmp_dkv,
+    int b, int t, int d, int kv_d, int ksz
+) {
+    int n_tok = b * t;
+    int64_t total = (int64_t)n_tok * 2 * kv_d;
+    int g = (int)((total + 255) / 256);
+    k_qkv_extract_kv<<<g, 256, 0, s_stream>>>(dqkv, tmp_dkv, n_tok, d, kv_d);
+    k_qkv_sconv_bwd_dx<<<g, 256, 0, s_stream>>>(tmp_dkv, w_k, w_v, dqkv, b, t, d, kv_d, ksz);
+    k_qkv_sconv_bwd_dw<<<ksz * 2 * kv_d, 256, 0, s_stream>>>(tmp_dkv, kv_raw, g_wk, g_wv, b, t, kv_d, ksz);
+}
+
+extern "C" int tm_qkv_sconv_self_test() {
+    const int B = 2, T = 16, D = 64, KVD = 32, KSZ = 4;
+    const int N = B * T, QKV_S = D + 2 * KVD;
+    std::vector<float> fq(N * QKV_S), fwk(KSZ * KVD), fwv(KSZ * KVD), fg(N * QKV_S);
+    std::vector<float> uq(N * QKV_S), uwk(KSZ * KVD), uwv(KSZ * KVD);
+    uint64_t st = 0x5C041234ULL;
+    auto nxt = [&]() -> float {
+        st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+        return ((float)((st >> 40) & 0xFFFFFF) / 16777216.0f) * 2.0f - 1.0f;
+    };
+    for (auto& x : fq) x = nxt() * 0.6f;
+    for (auto& x : fwk) x = nxt() * 0.5f;
+    for (auto& x : fwv) x = nxt() * 0.5f;
+    for (auto& x : fg) x = nxt() * 0.5f;
+    for (auto& x : uq) x = nxt();
+    for (auto& x : uwk) x = nxt();
+    for (auto& x : uwv) x = nxt();
+
+    auto to_bf = [](const std::vector<float>& v) {
+        std::vector<__nv_bfloat16> o(v.size());
+        for (size_t i = 0; i < v.size(); ++i) o[i] = __float2bfloat16(v[i]);
+        return o;
+    };
+    auto bq = to_bf(fq), bwk = to_bf(fwk), bwv = to_bf(fwv), bg = to_bf(fg);
+    __nv_bfloat16 *dq, *dkr, *dwk, *dwv, *ddq, *dtmp;
+    float *dgk, *dgv;
+    cudaMalloc(&dq, bq.size() * 2); cudaMalloc(&dkr, (size_t)N * 2 * KVD * 2);
+    cudaMalloc(&dwk, bwk.size() * 2); cudaMalloc(&dwv, bwv.size() * 2);
+    cudaMalloc(&ddq, bg.size() * 2); cudaMalloc(&dtmp, (size_t)N * 2 * KVD * 2);
+    cudaMalloc(&dgk, fwk.size() * 4); cudaMalloc(&dgv, fwv.size() * 4);
+
+    cudaMemcpyAsync(dq, bq.data(), bq.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemcpyAsync(dwk, bwk.data(), bwk.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemcpyAsync(dwv, bwv.data(), bwv.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    tm_qkv_sconv_fwd(dq, dkr, dwk, dwv, B, T, D, KVD, KSZ);
+
+    cudaMemcpyAsync(ddq, bg.data(), bg.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemsetAsync(dgk, 0, fwk.size() * 4, s_stream);
+    cudaMemsetAsync(dgv, 0, fwv.size() * 4, s_stream);
+    tm_qkv_sconv_bwd(ddq, dkr, dwk, dwv, dgk, dgv, dtmp, B, T, D, KVD, KSZ);
+
+    std::vector<__nv_bfloat16> h_ddq(bg.size());
+    std::vector<float> h_gk(fwk.size()), h_gv(fwv.size());
+    cudaMemcpyAsync(h_ddq.data(), ddq, bg.size() * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_gk.data(), dgk, fwk.size() * 4, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_gv.data(), dgv, fwv.size() * 4, cudaMemcpyDeviceToHost, s_stream);
+    cudaStreamSynchronize(s_stream);
+
+    auto q64 = [](const std::vector<__nv_bfloat16>& v) {
+        std::vector<double> o(v.size());
+        for (size_t i = 0; i < v.size(); ++i) o[i] = (double)__bfloat162float(v[i]);
+        return o;
+    };
+    auto qq = q64(bq), qwk = q64(bwk), qwv = q64(bwv), qg = q64(bg);
+    auto cpu_loss = [&](const std::vector<double>& vq, const std::vector<double>& vwk, const std::vector<double>& vwv) {
+        double loss = 0.0;
+        for (int bi = 0; bi < B; ++bi) {
+            for (int ti = 0; ti < T; ++ti) {
+                int n = bi * T + ti;
+                for (int c = 0; c < D; ++c) loss += vq[n * QKV_S + c] * qg[n * QKV_S + c];
+                for (int c = 0; c < 2 * KVD; ++c) {
+                    int is_v = c >= KVD;
+                    int cc = is_v ? (c - KVD) : c;
+                    const auto& w = is_v ? vwv : vwk;
+                    double acc = 0.0;
+                    for (int m = 0; m < KSZ; ++m) {
+                        int st2 = ti - m;
+                        if (st2 >= 0) acc += w[m * KVD + cc] * vq[(bi * T + st2) * QKV_S + D + c];
+                    }
+                    loss += acc * qg[n * QKV_S + D + c];
+                }
+            }
+        }
+        return loss;
+    };
+    auto pert = [](const std::vector<double>& x, const std::vector<float>& u, double e) {
+        std::vector<double> o(x.size());
+        for (size_t i = 0; i < x.size(); ++i) o[i] = x[i] + e * (double)u[i];
+        return o;
+    };
+    const double EPS = 1e-6;
+    double fd_q = (cpu_loss(pert(qq, uq, EPS), qwk, qwv) - cpu_loss(pert(qq, uq, -EPS), qwk, qwv)) / (2 * EPS);
+    double fd_k = (cpu_loss(qq, pert(qwk, uwk, EPS), qwv) - cpu_loss(qq, pert(qwk, uwk, -EPS), qwv)) / (2 * EPS);
+    double fd_v = (cpu_loss(qq, qwk, pert(qwv, uwv, EPS)) - cpu_loss(qq, qwk, pert(qwv, uwv, -EPS))) / (2 * EPS);
+    double an_q = 0, an_k = 0, an_v = 0;
+    for (size_t i = 0; i < uq.size(); ++i) an_q += (double)__bfloat162float(h_ddq[i]) * (double)uq[i];
+    for (size_t i = 0; i < uwk.size(); ++i) an_k += (double)h_gk[i] * (double)uwk[i];
+    for (size_t i = 0; i < uwv.size(); ++i) an_v += (double)h_gv[i] * (double)uwv[i];
+    auto rel = [](double a, double b) { return fabs(a - b) / std::max(1e-6, std::max(fabs(a), fabs(b))); };
+    double eq = rel(an_q, fd_q), ek = rel(an_k, fd_k), ev = rel(an_v, fd_v);
+    cudaFree(dq); cudaFree(dkr); cudaFree(dwk); cudaFree(dwv);
+    cudaFree(ddq); cudaFree(dtmp); cudaFree(dgk); cudaFree(dgv);
+    if (eq > 0.02 || ek > 0.02 || ev > 0.02) {
+        fprintf(stderr, "  [FAIL] 14. KV Short-Conv FD (GQA shape D=64,KVD=32,k=4): err=(q=%.5f,wk=%.5f,wv=%.5f)\n", eq, ek, ev);
+        return 1;
+    }
+    printf("  [PASS] 14. KV Short-Conv FD (GQA shape D=64,KVD=32,k=4): err=(q=%.5f,wk=%.5f,wv=%.5f)\n", eq, ek, ev);
+    return 0;
+}
+
+extern "C" int tm_gqa_swa_self_test() {
+    // End-to-end FP64 central FD check: GQA (H=8, H_kv=2, HD=64) + SWA (window=32, T=96) through RoPE+QKNorm+FA2!
+    const int B = 1, H = 8, H_KV = 2, T = 96, HD = 64, WIN = 32;
+    const int D = H * HD, KVD = H_KV * HD, QKV_D = D + 2 * KVD;
+    const float SCALE_MULT = 1.44f, ROPE_BASE = 100000.0f;
+    std::vector<float> fqkv(B * T * QKV_D), fdo(B * T * D), uqkv(B * T * QKV_D);
+    uint64_t st = 0x60A50A11ULL;
+    auto nxt = [&]() -> float {
+        st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+        return ((float)((st >> 40) & 0xFFFFFF) / 16777216.0f) * 2.0f - 1.0f;
+    };
+    for (auto& x : fqkv) x = nxt() * 0.5f;
+    for (auto& x : fdo)  x = nxt() * 0.4f;
+    for (auto& x : uqkv) x = nxt();
+    auto to_bf = [](const std::vector<float>& v) {
+        std::vector<__nv_bfloat16> o(v.size());
+        for (size_t i = 0; i < v.size(); ++i) o[i] = __float2bfloat16(v[i]);
+        return o;
+    };
+    auto bqkv = to_bf(fqkv), bdo = to_bf(fdo);
+    __nv_bfloat16 *dqkv_in, *dq, *dk, *dv, *do_btd, *ddo, *ddq, *ddk, *ddv, *ddqkv;
+    float *dqinv, *dkinv, *dlse, *ddtmp;
+    cudaMalloc(&dqkv_in, bqkv.size() * 2);
+    cudaMalloc(&dq, (size_t)B * H * T * HD * 2);
+    cudaMalloc(&dk, (size_t)B * H_KV * T * HD * 2);
+    cudaMalloc(&dv, (size_t)B * H_KV * T * HD * 2);
+    cudaMalloc(&do_btd, (size_t)B * T * D * 2);
+    cudaMalloc(&ddo, bdo.size() * 2);
+    cudaMalloc(&ddq, (size_t)B * H * T * HD * 2);
+    cudaMalloc(&ddk, (size_t)B * H * T * HD * 2);
+    cudaMalloc(&ddv, (size_t)B * H * T * HD * 2);
+    cudaMalloc(&ddqkv, bqkv.size() * 2);
+    cudaMalloc(&dqinv, (size_t)B * H * T * 4);
+    cudaMalloc(&dkinv, (size_t)B * H_KV * T * 4);
+    cudaMalloc(&dlse, (size_t)B * H * T * 4);
+    cudaMalloc(&ddtmp, (size_t)B * H * T * 4);
+
+    cudaMemcpyAsync(dqkv_in, bqkv.data(), bqkv.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMemcpyAsync(ddo, bdo.data(), bdo.size() * 2, cudaMemcpyHostToDevice, s_stream);
+    tm_qkv_rope_qknorm_vresid_gqa_fwd(dqkv_in, dq, dk, dv, nullptr, nullptr, nullptr, nullptr, dqinv, dkinv,
+                                      B, H, H_KV, T, HD, 1, 1, 0, ROPE_BASE);
+    tm_flash_attn_gqa_swa_fwd(dq, dk, dv, do_btd, dlse, B, H, H_KV, T, HD, SCALE_MULT, WIN);
+    tm_flash_attn_gqa_swa_bwd(dq, dk, dv, do_btd, ddo, dlse, ddtmp, ddq, ddk, ddv, B, H, H_KV, T, HD, SCALE_MULT, WIN);
+    tm_qkv_rope_qknorm_vresid_gqa_bwd(ddq, ddk, ddv, dq, dk, dqkv_in, nullptr, nullptr, nullptr, nullptr, dqinv, dkinv,
+                                      ddqkv, nullptr, nullptr, nullptr, nullptr, B, H, H_KV, T, HD, 1, 1, 0, ROPE_BASE);
+
+    std::vector<__nv_bfloat16> h_o(B * T * D), h_dqkv(bqkv.size());
+    cudaMemcpyAsync(h_o.data(), do_btd, h_o.size() * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_dqkv.data(), ddqkv, h_dqkv.size() * 2, cudaMemcpyDeviceToHost, s_stream);
+    cudaStreamSynchronize(s_stream);
+
+    // Exact FP64 CPU reference for GQA + SWA + RoPE + QK-Norm
+    std::vector<double> q64(bqkv.size()), g64(bdo.size());
+    for (size_t i = 0; i < bqkv.size(); ++i) q64[i] = (double)__bfloat162float(bqkv[i]);
+    for (size_t i = 0; i < bdo.size(); ++i)  g64[i] = (double)__bfloat162float(bdo[i]);
+    auto cpu_fwd = [&](const std::vector<double>& vqkv, std::vector<double>* out_o) -> double {
+        std::vector<double> Q(H * T * HD), K(H_KV * T * HD), V(H_KV * T * HD);
+        for (int t = 0; t < T; ++t) {
+            const double* row = &vqkv[t * QKV_D];
+            for (int h = 0; h < H; ++h) {
+                double ss = 0.0;
+                for (int p = 0; p < HD / 2; ++p) {
+                    double ang = (double)t * pow((double)ROPE_BASE, -(double)(2 * p) / (double)HD);
+                    double c = cos(ang), s = sin(ang);
+                    double a = row[h * HD + 2 * p], b2 = row[h * HD + 2 * p + 1];
+                    double r0 = a * c - b2 * s, r1 = a * s + b2 * c;
+                    Q[(h * T + t) * HD + 2 * p] = r0; Q[(h * T + t) * HD + 2 * p + 1] = r1;
+                    ss += r0 * r0 + r1 * r1;
+                }
+                double inv = 1.0 / sqrt(ss / HD + 1e-12);
+                for (int c = 0; c < HD; ++c) Q[(h * T + t) * HD + c] *= inv;
+            }
+            for (int h = 0; h < H_KV; ++h) {
+                double ss = 0.0;
+                for (int p = 0; p < HD / 2; ++p) {
+                    double ang = (double)t * pow((double)ROPE_BASE, -(double)(2 * p) / (double)HD);
+                    double c = cos(ang), s = sin(ang);
+                    double a = row[D + h * HD + 2 * p], b2 = row[D + h * HD + 2 * p + 1];
+                    double r0 = a * c - b2 * s, r1 = a * s + b2 * c;
+                    K[(h * T + t) * HD + 2 * p] = r0; K[(h * T + t) * HD + 2 * p + 1] = r1;
+                    ss += r0 * r0 + r1 * r1;
+                }
+                double inv = 1.0 / sqrt(ss / HD + 1e-12);
+                for (int c = 0; c < HD; ++c) {
+                    K[(h * T + t) * HD + c] *= inv;
+                    V[(h * T + t) * HD + c] = row[D + KVD + h * HD + c];
+                }
+            }
+        }
+        double sc = (double)SCALE_MULT / sqrt((double)HD);
+        double loss = 0.0;
+        int grp = H / H_KV;
+        for (int h = 0; h < H; ++h) {
+            int kvh = h / grp;
+            for (int i = 0; i < T; ++i) {
+                int j0 = std::max(0, i - WIN + 1);
+                double mx = -1e30;
+                std::vector<double> scores(i - j0 + 1);
+                for (int j = j0; j <= i; ++j) {
+                    double dot = 0.0;
+                    for (int c = 0; c < HD; ++c) dot += Q[(h * T + i) * HD + c] * K[(kvh * T + j) * HD + c];
+                    scores[j - j0] = dot * sc;
+                    if (scores[j - j0] > mx) mx = scores[j - j0];
+                }
+                double sm = 0.0;
+                for (auto& x : scores) { x = exp(x - mx); sm += x; }
+                for (int c = 0; c < HD; ++c) {
+                    double acc = 0.0;
+                    for (int j = j0; j <= i; ++j) acc += (scores[j - j0] / sm) * V[(kvh * T + j) * HD + c];
+                    if (out_o) (*out_o)[i * D + h * HD + c] = acc;
+                    loss += acc * g64[i * D + h * HD + c];
+                }
+            }
+        }
+        return loss;
+    };
+    std::vector<double> ref_o(B * T * D);
+    (void)cpu_fwd(q64, &ref_o);
+    double fwd_max = 0.0;
+    for (size_t i = 0; i < ref_o.size(); ++i) fwd_max = std::max(fwd_max, fabs((double)__bfloat162float(h_o[i]) - ref_o[i]));
+
+    auto pert = [&](double eps) {
+        std::vector<double> p = q64;
+        for (size_t i = 0; i < p.size(); ++i) p[i] += eps * (double)uqkv[i];
+        return p;
+    };
+    const double EPS = 1e-6;
+    double fd = (cpu_fwd(pert(EPS), nullptr) - cpu_fwd(pert(-EPS), nullptr)) / (2 * EPS);
+    double an = 0.0;
+    for (size_t i = 0; i < uqkv.size(); ++i) an += (double)__bfloat162float(h_dqkv[i]) * (double)uqkv[i];
+    double rel_err = fabs(an - fd) / std::max(1e-6, std::max(fabs(an), fabs(fd)));
+
+    cudaFree(dqkv_in); cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(do_btd);
+    cudaFree(ddo); cudaFree(ddq); cudaFree(ddk); cudaFree(ddv); cudaFree(ddqkv);
+    cudaFree(dqinv); cudaFree(dkinv); cudaFree(dlse); cudaFree(ddtmp);
+    if (fwd_max > 0.02 || rel_err > 0.025) {
+        fprintf(stderr, "  [FAIL] 15. GQA (8Q/2KV) + SWA (W=32,T=96) FA2 FD: fwd_max=%.5f bwd_rel=%.5f\n", fwd_max, rel_err);
+        return 1;
+    }
+    printf("  [PASS] 15. GQA (8Q/2KV) + SWA (W=32,T=96) FA2 FD: fwd_max=%.5f bwd_rel=%.5f\n", fwd_max, rel_err);
+    return 0;
+}
+
+// ============================================================================
+//   B) Block Attention Residuals (Kimi / Inkling-2 depth-wise softmax mixing)
+//      h_out = sum_{j=0}^{M-1} softmax_j(dot(RMSNorm(C_j), q) / sqrt(d)) * C_j
+// ============================================================================
+struct AttnResConstPtrs { const __nv_bfloat16* p[16]; };
+struct AttnResMutF32Ptrs { float* p[16]; };
+
+__global__ void k_attn_res_fwd(
+    AttnResConstPtrs c_ptrs,
+    const __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ h_out,
+    float* __restrict__ w_out,    // [n_tok, M]
+    float* __restrict__ inv_out,  // [n_tok, M]
+    int n_tok, int d, int m
+) {
+    int n = blockIdx.x;
+    if (n >= n_tok) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31, wid = tid >> 5;
+    __shared__ float sm[8];
+    __shared__ float s_inv[16];
+    __shared__ float s_logit[16];
+    __shared__ float s_w[16];
+
+    float inv_sqrt_d = rsqrtf((float)d);
+    for (int j = 0; j < m; ++j) {
+        const __nv_bfloat16* cj = c_ptrs.p[j] + (int64_t)n * d;
+        float ss = 0.0f, dq = 0.0f;
+        for (int i = tid; i < d; i += blockDim.x) {
+            float v = __bfloat162float(cj[i]);
+            float qv = __bfloat162float(q[i]);
+            ss += v * v;
+            dq += v * qv;
+        }
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            ss += __shfl_down_sync(0xffffffff, ss, sh);
+            dq += __shfl_down_sync(0xffffffff, dq, sh);
+        }
+        if (lane == 0) sm[wid] = ss;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+            for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+            if (lane == 0) s_inv[j] = rsqrtf(v / (float)d + 1e-6f);
+        }
+        __syncthreads();
+        if (lane == 0) sm[wid] = dq;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+            for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+            if (lane == 0) {
+                s_logit[j] = v * s_inv[j] * inv_sqrt_d;
+                inv_out[(int64_t)n * m + j] = s_inv[j];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float mx = -1e30f;
+        for (int j = 0; j < m; ++j) mx = fmaxf(mx, s_logit[j]);
+        float sm_e = 0.0f;
+        for (int j = 0; j < m; ++j) { s_w[j] = expf(s_logit[j] - mx); sm_e += s_w[j]; }
+        float inv_e = 1.0f / fmaxf(sm_e, 1e-12f);
+        for (int j = 0; j < m; ++j) {
+            s_w[j] *= inv_e;
+            w_out[(int64_t)n * m + j] = s_w[j];
+        }
+    }
+    __syncthreads();
+    __nv_bfloat16* ho = h_out + (int64_t)n * d;
+    for (int i = tid; i < d; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < m; ++j) {
+            acc += s_w[j] * __bfloat162float(c_ptrs.p[j][(int64_t)n * d + i]);
+        }
+        ho[i] = __float2bfloat16(acc);
+    }
+}
+
+__global__ void k_attn_res_bwd(
+    const __nv_bfloat16* __restrict__ dh_out,
+    AttnResConstPtrs c_ptrs,
+    const __nv_bfloat16* __restrict__ q,
+    const float* __restrict__ w_buf,
+    const float* __restrict__ inv_buf,
+    AttnResMutF32Ptrs dc_ptrs,
+    float* __restrict__ dq_acc,
+    int n_tok, int d, int m
+) {
+    int n = blockIdx.x;
+    if (n >= n_tok) return;
+    int tid = threadIdx.x;
+    int lane = tid & 31, wid = tid >> 5;
+    __shared__ float sm[8];
+    __shared__ float s_w[16];
+    __shared__ float s_inv[16];
+    __shared__ float s_dw[16];
+    __shared__ float s_ds[16];
+    __shared__ float s_qdot[16];
+
+    if (tid < m) {
+        s_w[tid] = w_buf[(int64_t)n * m + tid];
+        s_inv[tid] = inv_buf[(int64_t)n * m + tid];
+    }
+    __syncthreads();
+
+    const __nv_bfloat16* dh = dh_out + (int64_t)n * d;
+    float inv_sqrt_d = rsqrtf((float)d);
+    for (int j = 0; j < m; ++j) {
+        const __nv_bfloat16* cj = c_ptrs.p[j] + (int64_t)n * d;
+        float dwj = 0.0f, qdj = 0.0f;
+        for (int i = tid; i < d; i += blockDim.x) {
+            float cv = __bfloat162float(cj[i]);
+            dwj += __bfloat162float(dh[i]) * cv;
+            qdj += __bfloat162float(q[i]) * cv;
+        }
+        for (int sh = 16; sh > 0; sh >>= 1) {
+            dwj += __shfl_down_sync(0xffffffff, dwj, sh);
+            qdj += __shfl_down_sync(0xffffffff, qdj, sh);
+        }
+        if (lane == 0) sm[wid] = dwj;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+            for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+            if (lane == 0) s_dw[j] = v;
+        }
+        __syncthreads();
+        if (lane == 0) sm[wid] = qdj;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.0f;
+            for (int sh = 4; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffff, v, sh);
+            if (lane == 0) s_qdot[j] = (v * s_inv[j]) / (float)d;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float wdw = 0.0f;
+        for (int j = 0; j < m; ++j) wdw += s_w[j] * s_dw[j];
+        for (int j = 0; j < m; ++j) s_ds[j] = s_w[j] * (s_dw[j] - wdw) * inv_sqrt_d;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < d; i += blockDim.x) {
+        float dhi = __bfloat162float(dh[i]);
+        float qi = __bfloat162float(q[i]);
+        float dqi = 0.0f;
+        for (int j = 0; j < m; ++j) {
+            float cv = __bfloat162float(c_ptrs.p[j][(int64_t)n * d + i]);
+            float cnorm = cv * s_inv[j];
+            dqi += s_ds[j] * cnorm;
+            float dcij = s_w[j] * dhi + s_ds[j] * s_inv[j] * (qi - cnorm * s_qdot[j]);
+            dc_ptrs.p[j][(int64_t)n * d + i] += dcij;
+        }
+        atomicAdd(&dq_acc[i], dqi);
+    }
+}
+
+extern "C" void tm_attn_res_fwd(
+    const __nv_bfloat16* const* c_ptrs_host,
+    const __nv_bfloat16* q, __nv_bfloat16* h_out,
+    float* w_out, float* inv_out,
+    int n_tok, int d, int m
+) {
+    AttnResConstPtrs cp{};
+    for (int j = 0; j < m && j < 16; ++j) cp.p[j] = c_ptrs_host[j];
+    k_attn_res_fwd<<<n_tok, 256, 0, s_stream>>>(cp, q, h_out, w_out, inv_out, n_tok, d, m);
+}
+
+extern "C" void tm_attn_res_bwd(
+    const __nv_bfloat16* dh_out,
+    const __nv_bfloat16* const* c_ptrs_host,
+    const __nv_bfloat16* q, const float* w_buf, const float* inv_buf,
+    float* const* dc_ptrs_host, float* dq_acc,
+    int n_tok, int d, int m
+) {
+    AttnResConstPtrs cp{};
+    AttnResMutF32Ptrs dcp{};
+    for (int j = 0; j < m && j < 16; ++j) { cp.p[j] = c_ptrs_host[j]; dcp.p[j] = dc_ptrs_host[j]; }
+    k_attn_res_bwd<<<n_tok, 256, 0, s_stream>>>(dh_out, cp, q, w_buf, inv_buf, dcp, dq_acc, n_tok, d, m);
+}
+
+extern "C" int tm_attn_res_self_test() {
+    constexpr int N = 16, D = 64, M = 5;
+    uint64_t st = 0xA774E501ULL;
+    auto nxt = [&]() -> float {
+        st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+        return ((float)((st >> 40) & 0xFFFFFF) / 16777216.0f) * 2.0f - 1.0f;
+    };
+    auto to_bf = [](const std::vector<float>& v) {
+        std::vector<__nv_bfloat16> o(v.size());
+        for (size_t i = 0; i < v.size(); ++i) o[i] = __float2bfloat16(v[i]);
+        return o;
+    };
+    std::vector<std::vector<float>> fc(M, std::vector<float>(N * D)), uc(M, std::vector<float>(N * D));
+    std::vector<float> fq(D), uq(D), fg(N * D);
+    for (int j = 0; j < M; ++j) {
+        for (auto& x : fc[j]) x = nxt() * 0.7f;
+        for (auto& x : uc[j]) x = nxt();
+    }
+    for (auto& x : fq) x = nxt() * 0.6f;
+    for (auto& x : uq) x = nxt();
+    for (auto& x : fg) x = nxt() * 0.5f;
+
+    __nv_bfloat16 *dc_in[M], *dq_d, *dho, *dg_d;
+    float *ddc[M], *dw_b, *dinv_b, *ddq;
+    for (int j = 0; j < M; ++j) {
+        auto bc = to_bf(fc[j]);
+        cudaMalloc(&dc_in[j], N * D * 2);
+        cudaMemcpyAsync(dc_in[j], bc.data(), N * D * 2, cudaMemcpyHostToDevice, s_stream);
+        cudaMalloc(&ddc[j], N * D * 4);
+        cudaMemsetAsync(ddc[j], 0, N * D * 4, s_stream);
+    }
+    auto bq = to_bf(fq), bg = to_bf(fg);
+    cudaMalloc(&dq_d, D * 2); cudaMemcpyAsync(dq_d, bq.data(), D * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMalloc(&dg_d, N * D * 2); cudaMemcpyAsync(dg_d, bg.data(), N * D * 2, cudaMemcpyHostToDevice, s_stream);
+    cudaMalloc(&dho, N * D * 2);
+    cudaMalloc(&dw_b, N * M * 4); cudaMalloc(&dinv_b, N * M * 4);
+    cudaMalloc(&ddq, D * 4); cudaMemsetAsync(ddq, 0, D * 4, s_stream);
+
+    tm_attn_res_fwd(dc_in, dq_d, dho, dw_b, dinv_b, N, D, M);
+    tm_attn_res_bwd(dg_d, dc_in, dq_d, dw_b, dinv_b, ddc, ddq, N, D, M);
+
+    std::vector<std::vector<float>> h_dc(M, std::vector<float>(N * D));
+    std::vector<float> h_dq(D);
+    for (int j = 0; j < M; ++j) cudaMemcpyAsync(h_dc[j].data(), ddc[j], N * D * 4, cudaMemcpyDeviceToHost, s_stream);
+    cudaMemcpyAsync(h_dq.data(), ddq, D * 4, cudaMemcpyDeviceToHost, s_stream);
+    cudaStreamSynchronize(s_stream);
+
+    // Exact FP64 CPU central FD
+    std::vector<std::vector<double>> qc(M, std::vector<double>(N * D));
+    std::vector<double> qq(D), qg(N * D);
+    for (int j = 0; j < M; ++j) { auto bc = to_bf(fc[j]); for (int i = 0; i < N * D; ++i) qc[j][i] = (double)__bfloat162float(bc[i]); }
+    for (int i = 0; i < D; ++i) qq[i] = (double)__bfloat162float(bq[i]);
+    for (int i = 0; i < N * D; ++i) qg[i] = (double)__bfloat162float(bg[i]);
+
+    auto cpu_loss = [&](const std::vector<std::vector<double>>& vc, const std::vector<double>& vq) {
+        double loss = 0.0;
+        for (int n = 0; n < N; ++n) {
+            double s[16], w[16], mx = -1e30;
+            for (int j = 0; j < M; ++j) {
+                double ss = 0, dq = 0;
+                for (int i = 0; i < D; ++i) { double v = vc[j][n * D + i]; ss += v * v; dq += v * vq[i]; }
+                s[j] = dq / sqrt(ss / D + 1e-6) / sqrt((double)D);
+                if (s[j] > mx) mx = s[j];
+            }
+            double sm = 0;
+            for (int j = 0; j < M; ++j) { w[j] = exp(s[j] - mx); sm += w[j]; }
+            for (int j = 0; j < M; ++j) w[j] /= sm;
+            for (int i = 0; i < D; ++i) {
+                double acc = 0;
+                for (int j = 0; j < M; ++j) acc += w[j] * vc[j][n * D + i];
+                loss += acc * qg[n * D + i];
+            }
+        }
+        return loss;
+    };
+    const double EPS = 1e-6;
+    auto pert_c = [&](double e) {
+        auto o = qc;
+        for (int j = 0; j < M; ++j) for (int i = 0; i < N * D; ++i) o[j][i] += e * (double)uc[j][i];
+        return o;
+    };
+    auto pert_q = [&](double e) {
+        auto o = qq;
+        for (int i = 0; i < D; ++i) o[i] += e * (double)uq[i];
+        return o;
+    };
+    double fd_c = (cpu_loss(pert_c(EPS), qq) - cpu_loss(pert_c(-EPS), qq)) / (2 * EPS);
+    double fd_q = (cpu_loss(qc, pert_q(EPS)) - cpu_loss(qc, pert_q(-EPS))) / (2 * EPS);
+    double an_c = 0, an_q = 0;
+    for (int j = 0; j < M; ++j) for (int i = 0; i < N * D; ++i) an_c += (double)h_dc[j][i] * (double)uc[j][i];
+    for (int i = 0; i < D; ++i) an_q += (double)h_dq[i] * (double)uq[i];
+    auto rel = [](double a, double b) { return fabs(a - b) / std::max(1e-6, std::max(fabs(a), fabs(b))); };
+    double ec = rel(an_c, fd_c), eq = rel(an_q, fd_q);
+    for (int j = 0; j < M; ++j) { cudaFree(dc_in[j]); cudaFree(ddc[j]); }
+    cudaFree(dq_d); cudaFree(dg_d); cudaFree(dho); cudaFree(dw_b); cudaFree(dinv_b); cudaFree(ddq);
+    if (ec > 0.01 || eq > 0.01) {
+        fprintf(stderr, "  [FAIL] 16. Block AttnRes FD (M=5, D=64): err=(c=%.5f, q=%.5f)\n", ec, eq);
+        return 1;
+    }
+    printf("  [PASS] 16. Block AttnRes FD (M=5, D=64): err=(c=%.5f, q=%.5f)\n", ec, eq);
+    return 0;
+}
+
+// ============================================================================
+// Multi-Token Prediction (MTP, DeepSeek-V3 / Qwen4) Helpers
+//   tm_concat2_bf16:    out[n, 2*D] = [a[n, D] || b[n, D]]
+//   tm_split_add_bf16:  da_acc[n, D] += grad_in[n, 0..D]; db_out[n, D] = grad_in[n, D..2*D]
+// ============================================================================
+__global__ void k_concat2_bf16(
+    const __nv_bfloat16* __restrict__ a,
+    const __nv_bfloat16* __restrict__ b,
+    __nv_bfloat16* __restrict__ out,
+    int64_t n_el, int d
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_el) return;
+    int64_t row = idx / d;
+    int col = (int)(idx - row * d);
+    out[row * (2 * d) + col] = a[idx];
+    out[row * (2 * d) + d + col] = b[idx];
+}
+
+__global__ void k_split_add_bf16(
+    const __nv_bfloat16* __restrict__ grad_in,
+    __nv_bfloat16* __restrict__ da_acc,
+    __nv_bfloat16* __restrict__ db_out,
+    int64_t n_el, int d
+) {
+    int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_el) return;
+    int64_t row = idx / d;
+    int col = (int)(idx - row * d);
+    float ga = __bfloat162float(grad_in[row * (2 * d) + col]);
+    float prev = __bfloat162float(da_acc[idx]);
+    da_acc[idx] = __float2bfloat16(prev + ga);
+    db_out[idx] = grad_in[row * (2 * d) + d + col];
+}
+
+extern "C" void tm_concat2_bf16(
+    const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* out, int n_tok, int d
+) {
+    int64_t n_el = (int64_t)n_tok * d;
+    k_concat2_bf16<<<(int)((n_el + 255) / 256), 256, 0, s_stream>>>(a, b, out, n_el, d);
+}
+
+extern "C" void tm_split_add_bf16(
+    const __nv_bfloat16* grad_in, __nv_bfloat16* da_acc, __nv_bfloat16* db_out, int n_tok, int d
+) {
+    int64_t n_el = (int64_t)n_tok * d;
+    k_split_add_bf16<<<(int)((n_el + 255) / 256), 256, 0, s_stream>>>(grad_in, da_acc, db_out, n_el, d);
+}
