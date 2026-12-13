@@ -372,8 +372,11 @@ struct Config {
     muon_beta: f32,
     normuon_beta2: f32,
     use_wsd: bool,
+    final_lr_frac: f32,
     no_grad_clip: bool,
     sota_arch: bool,    // 0 B/p SOTA arch: zero-init proj, post-embed norm, smear_gate, resid/x0/backout lambdas, softcap=15
+    use_ogate: bool,    // Per-head input-dependent attention output gate (NeurIPS 2025 "Gated Attention", 0 extra act VRAM!)
+    use_unet: bool,     // U-Net encoder->decoder skip connections (0 B/p static, active when ckpt_n == 0)
     relu2: bool,        // ReLU^2 MLP (2 GEMMs, 0 per-layer z_ff buffer -> lower peak VRAM & faster!)
     softcap: f32,
     use_lm_bias: bool,
@@ -397,7 +400,7 @@ impl Config {
                 seq_len: 512, mb: 16, grad_accum: 4,
                 tied_embed: false, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: false, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
             },
             "moe-518m" => Self {
@@ -407,7 +410,7 @@ impl Config {
                 seq_len: 512, mb: 16, grad_accum: 4,
                 tied_embed: false, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: false, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
             },
             "1b" => Self {
@@ -417,7 +420,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "2b" => Self {
@@ -427,7 +430,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-10b" => Self {
@@ -437,7 +440,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-20b" => Self {
@@ -447,7 +450,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-40b" => Self {
@@ -457,7 +460,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, final_lr_frac: 0.05, no_grad_clip: false, sota_arch: false, use_ogate: false, use_unet: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             other => panic!("Unknown preset '{other}'. Use: 135m | 1b | 2b | moe-518m | moe-10b | moe-20b | moe-40b"),
@@ -471,8 +474,10 @@ struct LayerParams {
     wo: MuonParam,
     v_lam: Option<AdamParam>,
     v_gate: Option<AdamParam>, // Per-head input-dependent gate [H * 33] (32 weights + 1 bias/head)
+    o_gate: Option<AdamParam>, // Per-head input-dependent attn output gate [H * 33]
     resid_lam: Option<AdamParam>,
     x0_lam: Option<AdamParam>,
+    skip_lam: Option<AdamParam>, // U-Net encoder->decoder skip scalar [1]
     n2: AdamParam,
     // Dense FFN (when n_experts == 0)
     w13: Option<MuonParam>,
@@ -650,7 +655,8 @@ struct Workspace {
     dx0_acc: Option<GpuBuf<f32>>,
     x_backout: Option<GpuBuf<Bf16>>,
     dx_backout: Option<GpuBuf<Bf16>>,
-    dh_n1_gate: Option<GpuBuf<f32>>, // [n_tok * 32] tiny 1 MiB scratch for per-head v_gate input grad
+    dh_n1_gate: Option<GpuBuf<f32>>, // [n_tok * 32] tiny 1 MiB scratch for per-head v_gate + o_gate input grad
+    dx_unet: Vec<GpuBuf<Bf16>>,      // U-Net skip gradients (only allocated when use_unet && ckpt_n == 0)
     // Token ID buffers
     ids_x: GpuBuf<i32>,
     ids_y: GpuBuf<i32>,
@@ -725,9 +731,21 @@ impl Model {
                 let mut h = vec![Bf16(0); cfg.h * 33];
                 for hi in 0..cfg.h {
                     for c in 0..32 {
-                        h[hi * 33 + c] = Bf16::from_f32((rng.next_f32() * 0.02) as f32);
+                        h[hi * 33 + c] = Bf16::from_f32(rng.next_f32() * 0.02);
                     }
                     h[hi * 33 + 32] = Bf16::from_f32(0.0); // bias=0 -> initial sigmoid ~ 0.5
+                }
+                let p = AdamParam::new_const(cfg.h * 33, 0.0, 0.0);
+                p.w.copy_from_host(&h);
+                p
+            });
+            let o_gate = (sota && cfg.use_ogate).then(|| {
+                let mut h = vec![Bf16(0); cfg.h * 33];
+                for hi in 0..cfg.h {
+                    for c in 0..32 {
+                        h[hi * 33 + c] = Bf16::from_f32(rng.next_f32() * 0.02);
+                    }
+                    h[hi * 33 + 32] = Bf16::from_f32(0.0); // bias=0 -> initial 2*sigmoid(0) = 1.0 (identity!)
                 }
                 let p = AdamParam::new_const(cfg.h * 33, 0.0, 0.0);
                 p.w.copy_from_host(&h);
@@ -736,6 +754,9 @@ impl Model {
             let denom_l = cfg.l.saturating_sub(1).max(1) as f32;
             let resid_lam = sota.then(|| AdamParam::new_const(1, 1.15 - 0.10 * (i as f32) / denom_l, 0.05));
             let x0_lam = sota.then(|| AdamParam::new_const(1, 0.20 - 0.15 * (i as f32) / denom_l, 0.0));
+            let n_unet_cand = if sota && cfg.use_unet && cfg.l >= 4 { cfg.l / 2 - 1 } else { 0 };
+            let is_unet_dst = n_unet_cand > 0 && i >= cfg.l - 1 - n_unet_cand && i <= cfg.l - 2;
+            let skip_lam = is_unet_dst.then(|| AdamParam::new_const(1, 0.0, 0.0));
             let n2 = AdamParam::new_const(cfg.d, 1.0, 0.0);
             if cfg.n_experts == 0 {
                 let (w13_rows, w13_chunks) = if cfg.relu2 { (cfg.d_ff, 1) } else { (2 * cfg.d_ff, 2) };
@@ -750,7 +771,7 @@ impl Model {
                     MuonParam::new(cfg.d, cfg.d_ff, 1, res_std, fast_init, &mut rng)
                 };
                 layers.push(LayerParams {
-                    n1, wqkv, wo, v_lam, v_gate, resid_lam, x0_lam, n2,
+                    n1, wqkv, wo, v_lam, v_gate, o_gate, resid_lam, x0_lam, skip_lam, n2,
                     w13: Some(w13), w2: Some(w2),
                     sh_w13: None, sh_w2: None, router: None, expert_bias: None, step_counts: None,
                     exp_up: None, exp_down: None,
@@ -769,14 +790,16 @@ impl Model {
                 let router = AdamParam::new_normal(cfg.n_experts * cfg.d, 0.02, 0.1, &mut rng);
                 let expert_bias = GpuBuf::alloc_zero(cfg.n_experts);
                 let step_counts = GpuBuf::alloc_zero(cfg.n_experts);
+                let exp_up_std = if sota { g_std(cfg.d) * 0.4 } else { 0.02 };
+                let exp_dn_std = if sota { 0.001 } else { res_std };
                 let exp_up = MuonExpertParam::new(
-                    cfg.n_experts, 2 * cfg.d_exp, cfg.d, 2, 0.02, cfg.fp8_experts, fast_init, &mut rng, &tmp_amax
+                    cfg.n_experts, 2 * cfg.d_exp, cfg.d, 2, exp_up_std, cfg.fp8_experts, fast_init, &mut rng, &tmp_amax
                 );
                 let exp_down = MuonExpertParam::new(
-                    cfg.n_experts, cfg.d, cfg.d_exp, 1, res_std, cfg.fp8_experts, fast_init, &mut rng, &tmp_amax
+                    cfg.n_experts, cfg.d, cfg.d_exp, 1, exp_dn_std, cfg.fp8_experts, fast_init, &mut rng, &tmp_amax
                 );
                 layers.push(LayerParams {
-                    n1, wqkv, wo, v_lam, v_gate, resid_lam, x0_lam, n2,
+                    n1, wqkv, wo, v_lam, v_gate, o_gate, resid_lam, x0_lam, skip_lam, n2,
                     w13: None, w2: None,
                     sh_w13: Some(sh_w13), sh_w2: Some(sh_w2),
                     router: Some(router), expert_bias: Some(expert_bias), step_counts: Some(step_counts),
@@ -800,7 +823,7 @@ impl Model {
         // NS5 A/A2 buffer: worst-case 1 item's chunks * min(m, c)^2 (3*d^2 for wqkv)
         let ns_a_elems = 16_000_000usize.max(3 * cfg.d * cfg.d);
 
-        let ws = Workspace {
+        let mut ws = Workspace {
             x_cur: GpuBuf::alloc(n_tok * cfg.d),
             h_final: GpuBuf::alloc(n_tok * cfg.d),
             norm_f_inv: GpuBuf::alloc(n_tok),
@@ -847,7 +870,8 @@ impl Model {
             dx0_acc: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
             x_backout: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
             dx_backout: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
-            dh_n1_gate: (sota && cfg.v_resid).then(|| GpuBuf::alloc_zero(n_tok * 32)),
+            dh_n1_gate: (sota && (cfg.v_resid || cfg.use_ogate)).then(|| GpuBuf::alloc_zero(n_tok * 32)),
+            dx_unet: Vec::new(),
             ids_x: GpuBuf::alloc(n_tok),
             ids_y: GpuBuf::alloc(n_tok),
         };
@@ -891,6 +915,12 @@ impl Model {
         }
         cfg.ckpt_layers = Some(ckpt_n);
         cfg.grad_ckpt = ckpt_n > 0;
+        if sota && cfg.use_unet && ckpt_n == 0 && cfg.l >= 4 {
+            let n_unet = cfg.l / 2 - 1;
+            ws.dx_unet = (0..n_unet).map(|_| GpuBuf::alloc(n_tok * cfg.d)).collect();
+        } else {
+            cfg.use_unet = false;
+        }
 
         if cfg.cache_fp8_wt && use_fp8_exp {
             for l in &mut layers {
@@ -975,6 +1005,8 @@ impl Model {
             adam_b += l.n1.state_bytes() + l.n2.state_bytes();
             if let Some(v) = &l.v_lam { adam_n += v.numel(); adam_b += v.state_bytes(); }
             if let Some(v) = &l.v_gate { adam_n += v.numel(); adam_b += v.state_bytes(); }
+            if let Some(v) = &l.o_gate { adam_n += v.numel(); adam_b += v.state_bytes(); }
+            if let Some(v) = &l.skip_lam { adam_n += v.numel(); adam_b += v.state_bytes(); }
             if let Some(r) = &l.router { adam_n += r.numel(); adam_b += r.state_bytes(); }
             for mp in [&l.wqkv, &l.wo] { muon_n += mp.numel(); muon_b += mp.state_bytes(); }
             if let Some(w) = &l.w13 { muon_n += w.numel(); muon_b += w.state_bytes(); }
@@ -1113,8 +1145,10 @@ impl Model {
             l.n2.g.zero();
             if let Some(v) = &l.v_lam { v.g.zero(); }
             if let Some(v) = &l.v_gate { v.g.zero(); }
+            if let Some(v) = &l.o_gate { v.g.zero(); }
             if let Some(v) = &l.resid_lam { v.g.zero(); }
             if let Some(v) = &l.x0_lam { v.g.zero(); }
+            if let Some(v) = &l.skip_lam { v.g.zero(); }
             if let Some(r) = &l.router { r.g.zero(); }
         }
     }
@@ -1128,8 +1162,20 @@ impl Model {
         let (hn1_p, wqkv_p, qkv_p) = {
             let l = &self.layers[li];
             let a = &self.acts[act_idx];
+            let n_unet = self.ws.dx_unet.len();
+            let unet_src = if n_unet > 0 && li >= cfg.l - 1 - n_unet && li <= cfg.l - 2 {
+                Some(cfg.l - 1 - li)
+            } else {
+                None
+            };
             unsafe {
-                if cfg.sota_arch {
+                if let Some(src) = unet_src {
+                    tm_resid_x0_skip_fwd(
+                        x_in_ptr, self.ws.x0.as_ref().unwrap().ptr, self.acts[src].x_in.ptr, a.x_in.ptr,
+                        l.resid_lam.as_ref().unwrap().w.ptr, l.x0_lam.as_ref().unwrap().w.ptr,
+                        l.skip_lam.as_ref().unwrap().w.ptr, (n_tok as i64) * (d as i64),
+                    );
+                } else if cfg.sota_arch {
                     tm_resid_x0_fwd(
                         x_in_ptr, self.ws.x0.as_ref().unwrap().ptr, a.x_in.ptr,
                         l.resid_lam.as_ref().unwrap().w.ptr, l.x0_lam.as_ref().unwrap().w.ptr,
@@ -1166,6 +1212,9 @@ impl Model {
             );
             tm_flash_attn_fwd(a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, a.lse.ptr,
                               cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32, scale_mult);
+            if let Some(og) = &l.o_gate {
+                tm_attn_ogate_fwd(a.attn_o.ptr, a.h_n1.ptr, og.w.ptr, n_tok, cfg.h as i32, cfg.hd as i32);
+            }
         }
         let t_f_fa = if prof { unsafe { tm_sync(); } t_fa0.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
         // x_mid = x_in + attn_o @ wo^T
@@ -1611,9 +1660,21 @@ impl Model {
         let rope_base = if cfg.sota_arch { 100000.0f32 } else { 10000.0f32 };
         let scale_mult = if cfg.sota_arch { 1.44f32 } else { 1.0f32 };
         let has_vgate = self.layers[li].v_gate.is_some();
+        let has_ogate = self.layers[li].o_gate.is_some();
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
+            let dh_gate = if has_vgate || has_ogate {
+                self.ws.dh_n1_gate.as_ref().map(|b| b.ptr).unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            };
+            if let Some(og) = &l.o_gate {
+                tm_attn_ogate_bwd(
+                    a.attn_o.ptr, self.ws.tmp1.ptr, a.h_n1.ptr, og.w.ptr,
+                    og.g.ptr, dh_gate, n_tok, cfg.h as i32, cfg.hd as i32,
+                );
+            }
             tm_flash_attn_bwd(
                 a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, self.ws.tmp1.ptr,
                 a.lse.ptr, self.ws.attn_d_tmp.ptr,
@@ -1624,18 +1685,13 @@ impl Model {
             let v_lam_g = l.v_lam.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
             let v_gate_w = l.v_gate.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
             let v_gate_g = l.v_gate.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
-            let dh_gate = if has_vgate {
-                self.ws.dh_n1_gate.as_ref().map(|b| b.ptr).unwrap_or(std::ptr::null_mut())
-            } else {
-                std::ptr::null_mut()
-            };
             tm_qkv_rope_qknorm_vresid_bwd(
                 self.ws.dq.ptr, self.ws.dk.ptr, self.ws.dv.ptr,
                 a.q.ptr, a.k.ptr, a.qkv.ptr, self.ws.v0.ptr, v_lam_w,
                 a.h_n1.ptr, v_gate_w,
                 a.q_inv.ptr, a.k_inv.ptr,
                 self.ws.dqkv.ptr, self.ws.dv0_acc.ptr, v_lam_g,
-                v_gate_g, dh_gate,
+                v_gate_g, if has_vgate { dh_gate } else { std::ptr::null_mut() },
                 cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
                 if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32, rope_base,
             );
@@ -1645,7 +1701,7 @@ impl Model {
         let wqkv_ptr = self.layers[li].wqkv.w.ptr;
         let hn1 = self.acts[act_idx].h_n1.ptr;
         self.gemm_bwd_pair(n_tok, 3 * d, d, self.ws.dqkv.ptr, wqkv_ptr, hn1, self.ws.tmp1.ptr, self.ws.dw_scratch.ptr, false);
-        if has_vgate {
+        if has_vgate || has_ogate {
             if let Some(dhg) = &self.ws.dh_n1_gate {
                 unsafe { tm_add_hn1_gate_grad(self.ws.tmp1.ptr, dhg.ptr, n_tok, d); }
             }
@@ -1660,18 +1716,40 @@ impl Model {
         }
 
         // RMSNorm1 backward: adds into ws.dx (so ws.dx now holds d(a.x_in)!)
+        let n_unet = self.ws.dx_unet.len();
+        let unet_src = if n_unet > 0 && li >= cfg.l - 1 - n_unet && li <= cfg.l - 2 {
+            Some(cfg.l - 1 - li)
+        } else {
+            None
+        };
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
             if cfg.sota_arch {
                 tm_rmsnorm_noparam_bwd(self.ws.tmp1.ptr, a.x_in.ptr, a.n1_inv.ptr, self.ws.dx.ptr, n_tok, d, 1);
-                tm_resid_x0_bwd(
-                    self.ws.dx.ptr, a.x_in.ptr,
-                    self.ws.x0.as_ref().unwrap().ptr, self.ws.dx0_acc.as_ref().unwrap().ptr,
-                    l.resid_lam.as_ref().unwrap().w.ptr, l.x0_lam.as_ref().unwrap().w.ptr,
-                    l.resid_lam.as_ref().unwrap().g.ptr, l.x0_lam.as_ref().unwrap().g.ptr,
-                    (n_tok as i64) * (d as i64),
-                );
+                if n_unet > 0 && li >= 1 && li <= n_unet {
+                    tm_add_bf16(self.ws.dx.ptr, self.ws.dx_unet[li - 1].ptr, self.ws.dx.ptr, (n_tok as i64) * (d as i64));
+                }
+                if let Some(src) = unet_src {
+                    tm_resid_x0_skip_bwd(
+                        self.ws.dx.ptr, a.x_in.ptr,
+                        self.ws.x0.as_ref().unwrap().ptr, self.acts[src].x_in.ptr,
+                        self.ws.dx0_acc.as_ref().unwrap().ptr, self.ws.dx_unet[src - 1].ptr,
+                        l.resid_lam.as_ref().unwrap().w.ptr, l.x0_lam.as_ref().unwrap().w.ptr,
+                        l.skip_lam.as_ref().unwrap().w.ptr,
+                        l.resid_lam.as_ref().unwrap().g.ptr, l.x0_lam.as_ref().unwrap().g.ptr,
+                        l.skip_lam.as_ref().unwrap().g.ptr,
+                        (n_tok as i64) * (d as i64),
+                    );
+                } else {
+                    tm_resid_x0_bwd(
+                        self.ws.dx.ptr, a.x_in.ptr,
+                        self.ws.x0.as_ref().unwrap().ptr, self.ws.dx0_acc.as_ref().unwrap().ptr,
+                        l.resid_lam.as_ref().unwrap().w.ptr, l.x0_lam.as_ref().unwrap().w.ptr,
+                        l.resid_lam.as_ref().unwrap().g.ptr, l.x0_lam.as_ref().unwrap().g.ptr,
+                        (n_tok as i64) * (d as i64),
+                    );
+                }
             } else {
                 tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_in.ptr, l.n1.w.ptr, a.n1_inv.ptr, self.ws.dx.ptr, l.n1.g.ptr, n_tok, d, 1);
             }
@@ -1953,7 +2031,11 @@ impl Model {
         let e_sub_elems = ch_pe * slice_elems;
         let slot = self.adam_step % ddiv;
         let slice_off = slot * slice_elems;
-        let rms = 0.2f32 * (m_full.max(c_pe) as f32).sqrt();
+        let rms = if self.cfg.sota_arch {
+            0.2f32 * (self.cfg.d as f32).sqrt() * ((m_full as f32 / c_pe as f32).max(1.0)).sqrt()
+        } else {
+            0.2f32 * (m_full.max(c_pe) as f32).sqrt()
+        };
         // Scale expert-only step size by sqrt(ddiv) so per-row RMS update rate matches full alpha=1.0 Muon!
         let lr = lr * (ddiv as f32).sqrt();
         // Bound experts per slice so both ns_u and ns_a stay inside scratch!
@@ -2084,6 +2166,8 @@ impl Model {
                     tm_sum_sq_f32(l.n2.g.ptr, l.n2.g.len as i64, acc);
                     if let Some(v) = &l.v_lam { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
                     if let Some(v) = &l.v_gate { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
+                    if let Some(v) = &l.o_gate { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
+                    if let Some(v) = &l.skip_lam { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
                     if let Some(r) = &l.router { tm_sum_sq_f32(r.g.ptr, r.g.len as i64, acc); }
                 }
             }
@@ -2129,8 +2213,10 @@ impl Model {
             let sb = self.next_seed(); apply_adam(&self.layers[li].n2, lr, self.layers[li].n2.wd, 0.90, 0.95, 1, sb);
             if self.layers[li].v_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].v_lam.as_ref().unwrap(), lr * 10.0, 0.0, 0.90, 0.95, 1, sc); }
             if self.layers[li].v_gate.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].v_gate.as_ref().unwrap(), smear_lr, 0.0, 0.80, 0.95, 0, sc); }
+            if self.layers[li].o_gate.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].o_gate.as_ref().unwrap(), smear_lr, 0.0, 0.80, 0.95, 0, sc); }
             if self.layers[li].resid_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].resid_lam.as_ref().unwrap(), scalar_lr * 0.01, 0.05, 0.80, 0.95, 0, sc); }
             if self.layers[li].x0_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].x0_lam.as_ref().unwrap(), scalar_lr, 0.0, 0.96, 0.95, 0, sc); }
+            if self.layers[li].skip_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].skip_lam.as_ref().unwrap(), smear_lr, 0.0, 0.80, 0.95, 0, sc); }
             if self.layers[li].router.is_some() { let sd = self.next_seed(); apply_adam(self.layers[li].router.as_ref().unwrap(), lr, self.layers[li].router.as_ref().unwrap().wd, 0.90, 0.95, 1, sd); }
         }
 
@@ -2576,7 +2662,105 @@ fn run_self_tests() {
         println!("  [PASS] Per-head v_gate finite-diff (vg={vg_err:.5}, x={x_err:.5}) + Paired E5M2 bwd GEMM (dx={rdx:.4}, dw={rdw:.4})");
     }
 
-    println!("ALL 7 CUDA SELF-TESTS PASSED!");
+    // 8. Per-head Attention Output Gate (ogate) + U-Net Resid/x0/Skip algebraic recovery exact analytical check
+    {
+        let (nt, h, hd) = (16usize, 4usize, 64usize);
+        let d = h * hd;
+        let mut rng = Rng::new(888);
+        let to_bf = |v: &[f32]| v.iter().map(|&x| Bf16::from_f32(x)).collect::<Vec<_>>();
+        let o_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.6)).collect();
+        let do_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.5)).collect();
+        let hn1_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.6)).collect();
+        let og_h: Vec<f32> = (0..h * 33).map(|_| rng.normal(0.25)).collect();
+
+        let o_g = GpuBuf::<Bf16>::alloc(nt * d); o_g.copy_from_host(&to_bf(&o_h));
+        let do_g = GpuBuf::<Bf16>::alloc(nt * d); do_g.copy_from_host(&to_bf(&do_h));
+        let hn1_g = GpuBuf::<Bf16>::alloc(nt * d); hn1_g.copy_from_host(&to_bf(&hn1_h));
+        let og_g = GpuBuf::<Bf16>::alloc(h * 33); og_g.copy_from_host(&to_bf(&og_h));
+        let dog_g = GpuBuf::<f32>::alloc_zero(h * 33);
+        let dhn1_g = GpuBuf::<f32>::alloc_zero(nt * 32);
+
+        unsafe {
+            tm_attn_ogate_fwd(o_g.ptr, hn1_g.ptr, og_g.ptr, nt as i32, h as i32, hd as i32);
+            tm_attn_ogate_bwd(o_g.ptr, do_g.ptr, hn1_g.ptr, og_g.ptr, dog_g.ptr, dhn1_g.ptr, nt as i32, h as i32, hd as i32);
+        }
+        let mut o_rec = vec![Bf16(0); nt * d]; o_g.copy_to_host(&mut o_rec);
+        let mut do_out = vec![Bf16(0); nt * d]; do_g.copy_to_host(&mut do_out);
+        let mut dog_out = vec![0.0f32; h * 33]; dog_g.copy_to_host(&mut dog_out);
+        let mut dhn1_out = vec![0.0f32; nt * 32]; dhn1_g.copy_to_host(&mut dhn1_out);
+
+        let mut ref_dog = vec![0.0f64; h * 33];
+        let mut ref_dhn1 = vec![0.0f64; nt * 32];
+        let mut rec_err = 0.0f64;
+        let mut do_err = 0.0f64;
+        for bt in 0..nt {
+            for hi in 0..h {
+                let mut dot = 0.0f64;
+                for c in 0..32 {
+                    dot += (Bf16::from_f32(hn1_h[bt * d + c]).to_f32() as f64) * (Bf16::from_f32(og_h[hi * 33 + c]).to_f32() as f64);
+                }
+                dot += Bf16::from_f32(og_h[hi * 33 + 32]).to_f32() as f64;
+                let sig = 1.0 / (1.0 + (-dot).exp());
+                let g = 2.0 * sig;
+                let mut dg = 0.0f64;
+                for e in 0..hd {
+                    let idx = bt * d + hi * hd + e;
+                    let ov = Bf16::from_f32(o_h[idx]).to_f32() as f64;
+                    let dy = Bf16::from_f32(do_h[idx]).to_f32() as f64;
+                    let yv = Bf16::from_f32((ov * g) as f32).to_f32() as f64;
+                    let o_back = yv / g;
+                    dg += dy * o_back;
+                    rec_err = rec_err.max((o_rec[idx].to_f32() as f64 - ov).abs());
+                    do_err = do_err.max((do_out[idx].to_f32() as f64 - dy * g).abs());
+                }
+                let dz = dg * g * (1.0 - sig);
+                ref_dog[hi * 33 + 32] += dz;
+                for c in 0..32 {
+                    let xv = Bf16::from_f32(hn1_h[bt * d + c]).to_f32() as f64;
+                    let wv = Bf16::from_f32(og_h[hi * 33 + c]).to_f32() as f64;
+                    ref_dog[hi * 33 + c] += dz * xv;
+                    ref_dhn1[bt * 32 + c] += dz * wv;
+                }
+            }
+        }
+        let og_err = dog_out.iter().zip(ref_dog.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
+        let ox_err = dhn1_out.iter().zip(ref_dhn1.iter()).map(|(&a, &b)| (a as f64 - b).abs()).fold(0.0f64, f64::max);
+        assert!(og_err < 1e-3 && ox_err < 1e-3 && rec_err < 0.03 && do_err < 0.03,
+            "ogate check failed: og={og_err} ox={ox_err} rec={rec_err} do={do_err}");
+
+        // U-Net resid_x0_skip algebraic recovery check
+        let n = nt * d;
+        let xh: Vec<f32> = (0..n).map(|_| rng.normal(0.5)).collect();
+        let x0h: Vec<f32> = (0..n).map(|_| rng.normal(0.5)).collect();
+        let xsh: Vec<f32> = (0..n).map(|_| rng.normal(0.5)).collect();
+        let dxh: Vec<f32> = (0..n).map(|_| rng.normal(0.5)).collect();
+        let xg = GpuBuf::<Bf16>::alloc(n); xg.copy_from_host(&to_bf(&xh));
+        let x0g = GpuBuf::<Bf16>::alloc(n); x0g.copy_from_host(&to_bf(&x0h));
+        let xsg = GpuBuf::<Bf16>::alloc(n); xsg.copy_from_host(&to_bf(&xsh));
+        let xmg = GpuBuf::<Bf16>::alloc(n);
+        let dxg = GpuBuf::<Bf16>::alloc(n); dxg.copy_from_host(&to_bf(&dxh));
+        let dx0g = GpuBuf::<f32>::alloc_zero(n);
+        let dxsg = GpuBuf::<Bf16>::alloc(n);
+        let rlg = GpuBuf::<Bf16>::alloc(1); rlg.copy_from_host(&[Bf16::from_f32(1.08)]);
+        let xlg = GpuBuf::<Bf16>::alloc(1); xlg.copy_from_host(&[Bf16::from_f32(0.15)]);
+        let slg = GpuBuf::<Bf16>::alloc(1); slg.copy_from_host(&[Bf16::from_f32(0.25)]);
+        let drl = GpuBuf::<f32>::alloc_zero(1);
+        let dxl = GpuBuf::<f32>::alloc_zero(1);
+        let dsl = GpuBuf::<f32>::alloc_zero(1);
+        unsafe {
+            tm_resid_x0_skip_fwd(xg.ptr, x0g.ptr, xsg.ptr, xmg.ptr, rlg.ptr, xlg.ptr, slg.ptr, n as i64);
+            tm_resid_x0_skip_bwd(dxg.ptr, xmg.ptr, x0g.ptr, xsg.ptr, dx0g.ptr, dxsg.ptr, rlg.ptr, xlg.ptr, slg.ptr, drl.ptr, dxl.ptr, dsl.ptr, n as i64);
+        }
+        let mut drl_h = [0.0f32]; drl.copy_to_host(&mut drl_h);
+        let mut dsl_h = [0.0f32]; dsl.copy_to_host(&mut dsl_h);
+        let exp_drl: f64 = dxh.iter().zip(xh.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let exp_dsl: f64 = dxh.iter().zip(xsh.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        let u_err = (drl_h[0] as f64 - exp_drl).abs().max((dsl_h[0] as f64 - exp_dsl).abs());
+        assert!(u_err < 0.25, "U-Net resid_x0_skip bwd failed: u_err={u_err}");
+        println!("  [PASS] Attn ogate (og={og_err:.5}, x={ox_err:.5}, rec={rec_err:.4}) + U-Net resid_x0_skip bwd (err={u_err:.4})");
+    }
+
+    println!("ALL 8 CUDA SELF-TESTS PASSED!");
 }
 
 // ============================================================================
@@ -2664,9 +2848,9 @@ fn main() {
             "--mb" => { i += 1; ov_mb = Some(args[i].parse().unwrap()); }
             "--grad-accum" => { i += 1; ov_ga = Some(args[i].parse().unwrap()); }
             "--dion-div" => { i += 1; /* handled below */ }
-            "--muon-lr-scale" | "--embed-lr" | "--head-lr" | "--warmup" | "--muon-wd" | "--init-gamma" | "--load-init" | "--dump-init" => { i += 1; /* handled below */ }
+            "--muon-lr-scale" | "--embed-lr" | "--head-lr" | "--warmup" | "--muon-wd" | "--final-lr-frac" | "--init-gamma" | "--load-init" | "--dump-init" => { i += 1; /* handled below */ }
             "--ckpt-layers" => { i += 1; /* handled below */ }
-            "--cache-fp8-wt" | "--auto-vram" | "--sota" | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--no-sota-arch" | "--no-relu2" | "--use-lm-bias" => { /* handled below */ }
+            "--cache-fp8-wt" | "--auto-vram" | "--sota" | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--no-sota-arch" | "--no-relu2" | "--no-ogate" | "--no-unet" | "--use-lm-bias" => { /* handled below */ }
             other => panic!("Unknown arg: {other}"),
         }
         i += 1;
@@ -2686,17 +2870,20 @@ fn main() {
     if args.iter().any(|a| a == "--turbo-aol") { cfg.turbo_aol = true; }
     if args.iter().any(|a| a == "--no-normuon") { cfg.normuon_beta2 = -1.0; }
     if args.iter().any(|a| a == "--sota") {
-        // SOTA v3 (0 B/p extra VRAM): Polar Express + MuonEq + Muon+ + NorMuon + Cautious WD + WSD + Embed/Head LR
-        // + 0 B/p Arch: zero-init proj, post-embed norm, smear_gate, per-head v_gate, resid/x0/backout lambdas,
-        //   BF16 lm_head, FP8 E5M2 paired bwd, RoPE 100K, 1.44x QK-Norm scale, softcap=15, ReLU^2, matrix-only gamma=0.75
+        // SOTA v4 (0 B/p extra static VRAM): Polar Express (Gram NS5) + MuonEq + Muon+ + NorMuon + Cautious WD + WSD (0.0 floor)
+        // + 0 B/p Arch: zero-init proj, post-embed norm, smear_gate, per-head v_gate + attn o_gate, U-Net skips,
+        //   resid/x0/backout lambdas, BF16 lm_head, FP8 E5M2 paired bwd, RoPE 100K, 1.44x QK-Norm scale, softcap=15, ReLU^2, gamma=0.75
         cfg.warmup = 40;
         cfg.use_wsd = true;
+        cfg.final_lr_frac = 0.05;
         cfg.no_grad_clip = true;
         cfg.embed_lr = Some(0.075);
         cfg.head_lr = Some(0.002);
         cfg.muon_lr *= 0.50;
         cfg.muon_wd = 0.07;
         cfg.sota_arch = true;
+        cfg.use_ogate = true;
+        cfg.use_unet = true;
         cfg.softcap = 15.0;
         cfg.use_lm_bias = false;
         cfg.init_gamma = Some(0.75);
@@ -2706,7 +2893,12 @@ fn main() {
         }
     }
     if args.iter().any(|a| a == "--use-lm-bias") { cfg.use_lm_bias = true; }
-    if args.iter().any(|a| a == "--no-sota-arch") { cfg.sota_arch = false; cfg.softcap = 0.0; cfg.use_lm_bias = true; }
+    if args.iter().any(|a| a == "--no-sota-arch") { cfg.sota_arch = false; cfg.use_ogate = false; cfg.use_unet = false; cfg.softcap = 0.0; cfg.use_lm_bias = true; }
+    if args.iter().any(|a| a == "--no-ogate") { cfg.use_ogate = false; }
+    if args.iter().any(|a| a == "--no-unet") { cfg.use_unet = false; }
+    if let Some(pos) = args.iter().position(|a| a == "--final-lr-frac") {
+        cfg.final_lr_frac = args[pos + 1].parse().unwrap();
+    }
     if args.iter().any(|a| a == "--no-relu2") {
         if cfg.relu2 {
             cfg.relu2 = false;
@@ -2849,7 +3041,7 @@ fn main() {
                 1.0f32
             } else {
                 let prog = (cfg.steps - it) as f32 / wd_iters as f32;
-                prog * 1.0 + (1.0 - prog) * 0.05
+                prog * 1.0 + (1.0 - prog) * cfg.final_lr_frac
             };
             cfg.lr * mult
         } else if step <= cfg.warmup {
@@ -2882,6 +3074,9 @@ fn main() {
 
         if step == 10 { steady_t0 = Some(Instant::now()); steady_toks = 0; }
 
+        let do_eval = matches!(step, 25 | 50 | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 1000 | 1100 | 1200) || step == cfg.steps;
+        let do_print = step <= 5 || do_eval || step % 50 == 0;
+
         model.zero_adam_grads();
         let seq_base = (step - 1) * (cfg.grad_accum * cfg.mb);
         let mut loss_acc = 0.0f32;
@@ -2891,7 +3086,7 @@ fn main() {
                 .collect();
             train.read_batch(&starts, cfg.seq_len, &mut xs, &mut ys);
             let is_last = bi + 1 == cfg.grad_accum;
-            loss_acc = model.forward_and_backward_microbatch(&xs, &ys, bi, true, is_last);
+            loss_acc = model.forward_and_backward_microbatch(&xs, &ys, bi, true, is_last && do_print);
         }
         let imb = model.optimizer_step(lr, muon_lr, wd_cur);
         if step >= 10 { steady_toks += toks_per_step; }
@@ -2900,8 +3095,6 @@ fn main() {
         let dt_wall = t0.elapsed().as_secs_f64();
         let dt_train = (dt_wall - eval_sec_acc).max(1e-3);
         let tps = tok_n as f64 / dt_train;
-        let do_eval = matches!(step, 25 | 50 | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 1000 | 1100 | 1200) || step == cfg.steps;
-        let do_print = step <= 5 || do_eval || step % 50 == 0;
         if do_print {
             println!(
                 "  [step {:5}/{} | {:6.1}M | {:6.1}s | {:6.1}K tok/s] lr={:.2e} loss={:.3}{}",

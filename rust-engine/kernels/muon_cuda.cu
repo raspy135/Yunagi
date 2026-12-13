@@ -2237,6 +2237,97 @@ extern "C" void tm_add_hn1_gate_grad(__nv_bfloat16* dst, float* src32, int n_tok
     k_add_hn1_gate_grad<<<grd, blk, 0, s_stream>>>(dst, src32, n_tok, D);
 }
 
+// Per-head input-dependent Attention Output Gate (NeurIPS 2025 "Gated Attention", 0 extra activation VRAM!)
+// Forward (in-place on attn_o [n_tok, D]): attn_o[bt, h, :] *= 2 * sigmoid(dot(ogate_w[h, 0..32], h_n1[bt, 0..32]) + ogate_w[h, 32])
+// Backward (in-place): recovers ungated attn_o = y / g, scales dy -> d_o = dy * g, accumulates d_ogate_w and dh_n1_gate!
+__global__ void k_attn_ogate_fwd(
+    __nv_bfloat16* __restrict__ attn_o, const __nv_bfloat16* __restrict__ h_n1,
+    const __nv_bfloat16* __restrict__ ogate_w, int n_tok, int H, int HD
+) {
+    int idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total = n_tok * H;
+    if (idx >= total) return;
+    int h = idx % H;
+    int bt = idx / H;
+    int D = H * HD;
+    int lane = threadIdx.x;
+    float xv = __bfloat162float(h_n1[(int64_t)bt * D + lane]);
+    float wv = __bfloat162float(ogate_w[h * 33 + lane]);
+    float dot = xv * wv;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh);
+    dot += __bfloat162float(ogate_w[h * 33 + 32]);
+    float g = 2.0f / (1.0f + expf(-dot));
+    __nv_bfloat16* o_head = attn_o + (int64_t)bt * D + h * HD;
+    for (int e = lane; e < HD; e += 32) {
+        o_head[e] = __float2bfloat16(__bfloat162float(o_head[e]) * g);
+    }
+}
+
+__global__ void k_attn_ogate_bwd(
+    __nv_bfloat16* __restrict__ attn_o_inout, __nv_bfloat16* __restrict__ d_attn_o_inout,
+    const __nv_bfloat16* __restrict__ h_n1, const __nv_bfloat16* __restrict__ ogate_w,
+    float* __restrict__ d_ogate_acc, float* __restrict__ dh_n1_gate_acc,
+    int n_tok, int H, int HD
+) {
+    int idx = blockIdx.x * blockDim.y + threadIdx.y;
+    int total = n_tok * H;
+    if (idx >= total) return;
+    int h = idx % H;
+    int bt = idx / H;
+    int D = H * HD;
+    int lane = threadIdx.x;
+    float xv = __bfloat162float(h_n1[(int64_t)bt * D + lane]);
+    float wv = __bfloat162float(ogate_w[h * 33 + lane]);
+    float dot = xv * wv;
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh);
+    dot += __bfloat162float(ogate_w[h * 33 + 32]);
+    float sig = 1.0f / (1.0f + expf(-dot));
+    float g = 2.0f * sig;
+    float inv_g = 1.0f / fmaxf(g, 1e-4f);
+
+    __nv_bfloat16* o_head = attn_o_inout + (int64_t)bt * D + h * HD;
+    __nv_bfloat16* d_head = d_attn_o_inout + (int64_t)bt * D + h * HD;
+    float dg_local = 0.0f;
+    for (int e = lane; e < HD; e += 32) {
+        float yv = __bfloat162float(o_head[e]);
+        float dy = __bfloat162float(d_head[e]);
+        float ov = yv * inv_g;
+        dg_local += dy * ov;
+        o_head[e] = __float2bfloat16(ov);
+        d_head[e] = __float2bfloat16(dy * g);
+    }
+    #pragma unroll
+    for (int sh = 16; sh > 0; sh >>= 1) dg_local += __shfl_xor_sync(0xffffffff, dg_local, sh);
+    float dz = dg_local * g * (1.0f - sig); // d(2*sig)/dz = 2*sig*(1-sig) = g*(1-sig)
+    if (d_ogate_acc) {
+        atomicAdd(&d_ogate_acc[h * 33 + lane], dz * xv);
+        if (lane == 0) atomicAdd(&d_ogate_acc[h * 33 + 32], dz);
+    }
+    if (dh_n1_gate_acc) {
+        atomicAdd(&dh_n1_gate_acc[(int64_t)bt * 32 + lane], dz * wv);
+    }
+}
+
+extern "C" void tm_attn_ogate_fwd(
+    __nv_bfloat16* attn_o, const __nv_bfloat16* h_n1, const __nv_bfloat16* ogate_w, int n_tok, int H, int HD
+) {
+    dim3 blk(32, 8);
+    int grd = (n_tok * H + 7) / 8;
+    k_attn_ogate_fwd<<<grd, blk, 0, s_stream>>>(attn_o, h_n1, ogate_w, n_tok, H, HD);
+}
+
+extern "C" void tm_attn_ogate_bwd(
+    __nv_bfloat16* attn_o_inout, __nv_bfloat16* d_attn_o_inout,
+    const __nv_bfloat16* h_n1, const __nv_bfloat16* ogate_w,
+    float* d_ogate_acc, float* dh_n1_gate_acc, int n_tok, int H, int HD
+) {
+    dim3 blk(32, 8);
+    int grd = (n_tok * H + 7) / 8;
+    k_attn_ogate_bwd<<<grd, blk, 0, s_stream>>>(attn_o_inout, d_attn_o_inout, h_n1, ogate_w, d_ogate_acc, dh_n1_gate_acc, n_tok, H, HD);
+}
+
 // ============================================================================
 // 4B. Blackwell Tensor-Core PTX FlashAttention-2 (mma.sync m16n8k16, O(1) HBM!)
 // ============================================================================
@@ -3370,6 +3461,89 @@ extern "C" void tm_resid_x0_bwd(
 ) {
     int g = (int)std::min<int64_t>(256, std::max<int64_t>(1, (n + 255) / 256));
     k_resid_x0_bwd<<<g, 256, 0, s_stream>>>(dx_inout, x_mixed, x0, dx0_acc, rl_p, xl_p, d_rl, d_xl, n);
+}
+
+// U-Net encoder->decoder skip fused into resid_x0 (exact algebraic recovery of x_prev!):
+// x_out = rl * x_in + xl * x0 + sl * x_skip
+__global__ void k_resid_x0_skip_fwd(
+    const __nv_bfloat16* __restrict__ x_in, const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ x_skip,
+    __nv_bfloat16* __restrict__ x_out, const __nv_bfloat16* __restrict__ rl_p, const __nv_bfloat16* __restrict__ xl_p,
+    const __nv_bfloat16* __restrict__ sl_p, int64_t n
+) {
+    float rl = fmaxf(__bfloat162float(*rl_p), 0.1f);
+    float xl = __bfloat162float(*xl_p);
+    float sl = __bfloat162float(*sl_p);
+    int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        x_out[i] = __float2bfloat16(rl * __bfloat162float(x_in[i]) + xl * __bfloat162float(x0[i]) + sl * __bfloat162float(x_skip[i]));
+    }
+}
+
+__global__ void k_resid_x0_skip_bwd(
+    __nv_bfloat16* __restrict__ dx_inout, const __nv_bfloat16* __restrict__ x_mixed,
+    const __nv_bfloat16* __restrict__ x0, const __nv_bfloat16* __restrict__ x_skip,
+    float* __restrict__ dx0_acc, __nv_bfloat16* __restrict__ dx_skip_out,
+    const __nv_bfloat16* __restrict__ rl_p, const __nv_bfloat16* __restrict__ xl_p, const __nv_bfloat16* __restrict__ sl_p,
+    float* __restrict__ d_rl, float* __restrict__ d_xl, float* __restrict__ d_sl, int64_t n
+) {
+    float rl = fmaxf(__bfloat162float(*rl_p), 0.1f);
+    float inv_rl = 1.0f / rl;
+    float xl = __bfloat162float(*xl_p);
+    float sl = __bfloat162float(*sl_p);
+    float sr = 0.0f, sx = 0.0f, ss = 0.0f;
+    for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t)gridDim.x * blockDim.x) {
+        float g = __bfloat162float(dx_inout[i]);
+        float x0v = __bfloat162float(x0[i]);
+        float xsv = __bfloat162float(x_skip[i]);
+        float xprev = (__bfloat162float(x_mixed[i]) - xl * x0v - sl * xsv) * inv_rl;
+        sr += g * xprev;
+        sx += g * x0v;
+        ss += g * xsv;
+        dx_inout[i] = __float2bfloat16(rl * g);
+        dx0_acc[i] += xl * g;
+        dx_skip_out[i] = __float2bfloat16(sl * g);
+    }
+    for (int sh = 16; sh > 0; sh >>= 1) {
+        sr += __shfl_down_sync(0xffffffff, sr, sh);
+        sx += __shfl_down_sync(0xffffffff, sx, sh);
+        ss += __shfl_down_sync(0xffffffff, ss, sh);
+    }
+    __shared__ float smr[8], smx[8], sms[8];
+    int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    if (lane == 0) { smr[wid] = sr; smx[wid] = sx; sms[wid] = ss; }
+    __syncthreads();
+    if (wid == 0) {
+        float vr = (lane < 8) ? smr[lane] : 0.0f;
+        float vx = (lane < 8) ? smx[lane] : 0.0f;
+        float vs = (lane < 8) ? sms[lane] : 0.0f;
+        for (int sh = 4; sh > 0; sh >>= 1) {
+            vr += __shfl_down_sync(0xffffffff, vr, sh);
+            vx += __shfl_down_sync(0xffffffff, vx, sh);
+            vs += __shfl_down_sync(0xffffffff, vs, sh);
+        }
+        if (lane == 0) {
+            atomicAdd(d_rl, vr);
+            atomicAdd(d_xl, vx);
+            atomicAdd(d_sl, vs);
+        }
+    }
+}
+
+extern "C" void tm_resid_x0_skip_fwd(
+    const __nv_bfloat16* x_in, const __nv_bfloat16* x0, const __nv_bfloat16* x_skip,
+    __nv_bfloat16* x_out, const __nv_bfloat16* rl_p, const __nv_bfloat16* xl_p, const __nv_bfloat16* sl_p, int64_t n
+) {
+    k_resid_x0_skip_fwd<<<(int)((n + 255) / 256), 256, 0, s_stream>>>(x_in, x0, x_skip, x_out, rl_p, xl_p, sl_p, n);
+}
+
+extern "C" void tm_resid_x0_skip_bwd(
+    __nv_bfloat16* dx_inout, const __nv_bfloat16* x_mixed, const __nv_bfloat16* x0, const __nv_bfloat16* x_skip,
+    float* dx0_acc, __nv_bfloat16* dx_skip_out,
+    const __nv_bfloat16* rl_p, const __nv_bfloat16* xl_p, const __nv_bfloat16* sl_p,
+    float* d_rl, float* d_xl, float* d_sl, int64_t n
+) {
+    int g = (int)std::min<int64_t>(256, std::max<int64_t>(1, (n + 255) / 256));
+    k_resid_x0_skip_bwd<<<g, 256, 0, s_stream>>>(dx_inout, x_mixed, x0, x_skip, dx0_acc, dx_skip_out, rl_p, xl_p, sl_p, d_rl, d_xl, d_sl, n);
 }
 
 // Backout: x_cur -= bl * x_backout; backward: d_bl -= dot(dx, x_backout), dx_backout = -bl * dx

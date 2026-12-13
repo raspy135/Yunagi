@@ -144,6 +144,14 @@ extern "C" {
         b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
     );
     pub fn tm_add_hn1_gate_grad(dst: *mut Bf16, src32: *mut f32, n_tok: i32, d: i32);
+    pub fn tm_attn_ogate_fwd(
+        attn_o: *mut Bf16, h_n1: *const Bf16, ogate_w: *const Bf16, n_tok: i32, h: i32, hd: i32,
+    );
+    pub fn tm_attn_ogate_bwd(
+        attn_o_inout: *mut Bf16, d_attn_o_inout: *mut Bf16,
+        h_n1: *const Bf16, ogate_w: *const Bf16,
+        d_ogate_acc: *mut f32, dh_n1_gate_acc: *mut f32, n_tok: i32, h: i32, hd: i32,
+    );
     pub fn tm_flash_attn_fwd(
         q: *const Bf16, k: *const Bf16, v: *const Bf16,
         o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, t: i32, hd: i32, scale_mult: f32,
@@ -177,6 +185,16 @@ extern "C" {
     pub fn tm_resid_x0_bwd(
         dx_inout: *mut Bf16, x_mixed: *const Bf16, x0: *const Bf16, dx0_acc: *mut f32,
         rl_p: *const Bf16, xl_p: *const Bf16, d_rl: *mut f32, d_xl: *mut f32, n: i64,
+    );
+    pub fn tm_resid_x0_skip_fwd(
+        x_in: *const Bf16, x0: *const Bf16, x_skip: *const Bf16, x_out: *mut Bf16,
+        rl_p: *const Bf16, xl_p: *const Bf16, sl_p: *const Bf16, n: i64,
+    );
+    pub fn tm_resid_x0_skip_bwd(
+        dx_inout: *mut Bf16, x_mixed: *const Bf16, x0: *const Bf16, x_skip: *const Bf16,
+        dx0_acc: *mut f32, dx_skip_out: *mut Bf16,
+        rl_p: *const Bf16, xl_p: *const Bf16, sl_p: *const Bf16,
+        d_rl: *mut f32, d_xl: *mut f32, d_sl: *mut f32, n: i64,
     );
     pub fn tm_backout_fwd(x_cur: *mut Bf16, x_bo: *const Bf16, bl_p: *const Bf16, n: i64);
     pub fn tm_backout_bwd(
