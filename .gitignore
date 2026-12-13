@@ -1,0 +1,33 @@
+# Large datasets, checkpoints, and build artifacts
+data/
+checkpoints/
+ckpts/
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.parquet
+*.tsk2
+*.tsk3
+
+# Rust & CUDA build artifacts / local DLLs
+rust-engine/target/
+rust-engine/target_*/
+rust-engine/cuda_win/
+*.obj
+*.o
+*.lib
+*.a
+*.exe
+*.pdb
+
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

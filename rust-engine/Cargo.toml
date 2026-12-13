@@ -1,0 +1,16 @@
+[package]
+name = "tsuki-muon"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "tsuki-muon"
+path = "src/muon_main.rs"
+
+[dependencies]
+# Zero bloat — pure Rust + native Blackwell CUDA/cuBLAS/cublasLt!
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

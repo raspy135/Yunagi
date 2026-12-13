@@ -1,0 +1,5 @@
+{"step": 0, "tokens": 0, "elapsed_sec": 0.0, "tok_per_sec": 0.0, "val_ppl": 38066.840}
+{"step": 25, "tokens": 819200, "elapsed_sec": 80.51, "tok_per_sec": 10175.1, "val_ppl": 6923.194}
+{"step": 50, "tokens": 1638400, "elapsed_sec": 123.39, "tok_per_sec": 13278.5, "val_ppl": 1844.323}
+{"step": 100, "tokens": 3276800, "elapsed_sec": 249.80, "tok_per_sec": 13117.6, "val_ppl": 687.560}
+{"step": 200, "tokens": 6553600, "elapsed_sec": 435.77, "tok_per_sec": 15039.1, "val_ppl": 352.528}

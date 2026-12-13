@@ -1,0 +1,188 @@
+#![allow(dead_code)]
+use std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct Bf16(pub u16);
+
+impl Bf16 {
+    #[inline]
+    pub fn from_f32(x: f32) -> Self {
+        let bits = x.to_bits();
+        let rounding = 0x7FFF + ((bits >> 16) & 1);
+        Bf16(((bits.wrapping_add(rounding)) >> 16) as u16)
+    }
+    #[inline]
+    pub fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+}
+
+extern "C" {
+    pub fn tm_init(fp8_scratch_mb: i32) -> i32;
+    pub fn tm_malloc(bytes: usize) -> *mut c_void;
+    pub fn tm_free(p: *mut c_void);
+    pub fn tm_memset_zero(p: *mut c_void, bytes: usize) -> i32;
+    pub fn tm_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn tm_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn tm_d2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+    pub fn tm_sync() -> i32;
+    pub fn tm_mem_info(free_b: *mut usize, total_b: *mut usize) -> i32;
+
+    pub fn tm_gemm_bf16(
+        trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
+        beta: f32, c: *mut Bf16, ldc: i32,
+    ) -> i32;
+    pub fn tm_gemm_bf16_to_f32(
+        trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
+        beta: f32, c: *mut f32, ldc: i32,
+    ) -> i32;
+    pub fn tm_gemm_fp8_bf16(
+        trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
+        beta: f32, c: *mut Bf16, ldc: i32,
+    ) -> i32;
+    pub fn tm_gemm_bf16_x_fp8w(
+        w_trans: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a_bf16: *const Bf16,
+        w_fp8_u8: *const u8, w_scale_ptr: *const f32,
+        beta: f32, c: *mut Bf16, ldc: i32, fallback_w_bf16: *mut Bf16,
+    ) -> i32;
+    pub fn tm_gemm_bf16_x_fp8w_pad(
+        w_trans: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a_bf16: *const Bf16,
+        w_fp8_u8: *const u8, w_scale_ptr: *const f32,
+        c_out: *mut Bf16, c_pad_scratch: *mut Bf16, fallback_w_bf16: *mut Bf16,
+    ) -> i32;
+
+    pub fn tm_muon_accum_q8(
+        g: *const Bf16, m_q: *mut i8, m_s: *mut Bf16,
+        n: i64, beta: f32, is_first: i32, use_sr: i32, seed: u32,
+    );
+    pub fn tm_muon_dequant_q8(m_q: *const i8, m_s: *const Bf16, out: *mut Bf16, n: i64);
+    pub fn tm_muon_ns5_bf16(
+        u_inout: *mut Bf16, x_tmp: *mut Bf16, a_tmp: *mut Bf16, a2_tmp: *mut Bf16,
+        batch: i32, rows: i32, cols: i32, steps: i32,
+    ) -> i32;
+    pub fn tm_sr_apply_bf16(
+        p: *mut Bf16, u: *const Bf16, n: i64, lr: f32, wd: f32, scale: f32, seed: u32,
+    );
+    pub fn tm_sr_apply_fp8_experts(
+        w_fp8_u8: *mut u8, w_scales: *mut f32, u: *const Bf16, tmp_amax: *mut f32,
+        n_experts: i32, elems_per_exp: i64, lr: f32, wd: f32, rms_scale: f32, seed: u32,
+    );
+    pub fn tm_init_fp8_experts_from_bf16(
+        src_bf16: *const Bf16, dst_fp8_u8: *mut u8, dst_scales: *mut f32, tmp_amax: *mut f32,
+        n_experts: i32, elems_per_exp: i64,
+    );
+
+    pub fn tm_compact_adam_sr_bf16(
+        p: *mut Bf16, g: *const Bf16, m: *mut Bf16, v: *mut Bf16,
+        n: i64, lr: f32, wd: f32, inv_m: f32, inv_v: f32, lookahead: i32, seed: u32, grad_scale: f32,
+    );
+    pub fn tm_compact_adam_f32_grad(
+        p: *mut Bf16, g: *const f32, m: *mut Bf16, v: *mut Bf16,
+        n: i64, lr: f32, wd: f32, inv_m: f32, inv_v: f32, lookahead: i32, seed: u32, grad_scale: f32,
+    );
+    pub fn tm_sum_sq_bf16(x: *const Bf16, n: i64, acc: *mut f32);
+    pub fn tm_sum_sq_f32(x: *const f32, n: i64, acc: *mut f32);
+
+    pub fn tm_embed_fwd(ids: *const i32, tbl: *const Bf16, out: *mut Bf16, n: i32, d: i32);
+    pub fn tm_embed_bwd(ids: *const i32, dout: *const Bf16, dtbl_f32: *mut f32, n: i32, d: i32);
+    pub fn tm_add_bf16(a: *const Bf16, b: *const Bf16, out: *mut Bf16, n: i64);
+    pub fn tm_rmsnorm_fwd(x: *const Bf16, w: *const Bf16, y: *mut Bf16, inv_rms: *mut f32, n: i32, d: i32);
+    pub fn tm_rmsnorm_bwd(
+        dy: *const Bf16, x: *const Bf16, w: *const Bf16, inv_rms: *const f32,
+        dx_add: *mut Bf16, dw_acc: *mut f32, n: i32, d: i32, add_to_dx: i32,
+    );
+    pub fn tm_qkv_rope_qknorm_vresid_fwd(
+        qkv: *const Bf16, q: *mut Bf16, k: *mut Bf16, v: *mut Bf16,
+        v0_buf: *mut Bf16, v_lam_ptr: *const Bf16,
+        q_inv_rms: *mut f32, k_inv_rms: *mut f32,
+        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32,
+    );
+    pub fn tm_qkv_rope_qknorm_vresid_bwd(
+        dq: *const Bf16, dk: *const Bf16, dv: *const Bf16,
+        q_norm: *const Bf16, k_norm: *const Bf16,
+        qkv_in: *const Bf16, v0_buf: *const Bf16, v_lam_ptr: *const Bf16,
+        q_inv_rms: *const f32, k_inv_rms: *const f32,
+        dqkv_out: *mut Bf16, dv0_acc: *mut f32, dv_lam_acc: *mut f32,
+        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32,
+    );
+    pub fn tm_flash_attn_fwd(
+        q: *const Bf16, k: *const Bf16, v: *const Bf16,
+        o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, t: i32, hd: i32,
+    );
+    pub fn tm_flash_attn_bwd(
+        q: *const Bf16, k: *const Bf16, v: *const Bf16,
+        o_btd: *const Bf16, do_btd: *const Bf16,
+        lse: *const f32, d_tmp: *mut f32,
+        dq: *mut Bf16, dk: *mut Bf16, dv: *mut Bf16,
+        b: i32, h: i32, t: i32, hd: i32,
+    );
+    pub fn tm_swiglu_fwd(gu: *const Bf16, z: *mut Bf16, n: i32, d_ff: i32);
+    pub fn tm_swiglu_bwd(dz: *const Bf16, gu: *const Bf16, dgu: *mut Bf16, n: i32, d_ff: i32);
+    pub fn tm_ce_chunk_inplace(
+        logits: *mut Bf16, bias: *const Bf16, targets: *const i32,
+        dbias_acc: *mut f32, loss_sum: *mut f32, n_chunk: i32, v: i32, inv_scale: f32, do_bwd: i32,
+    );
+
+    pub fn tm_quant_bf16_to_fp8(
+        src_bf16: *const Bf16, dst_fp8_u8: *mut u8, scale3: *mut f32, n: i64,
+    );
+    pub fn tm_gemm_fp8_pure_w(
+        w_trans: i32, m_pad: i32, n: i32, k: i32,
+        a_fp8_u8: *const u8, a_scale_ptr: *const f32,
+        w_fp8_u8: *const u8, w_scale_ptr: *const f32,
+        c_bf16: *mut Bf16,
+    ) -> i32;
+    pub fn tm_gemm_fp8_dw_tn(
+        m_out: i32, n_out: i32, k_pad: i32,
+        a_fp8_u8: *const u8, a_scale_ptr: *const f32,
+        b_fp8_u8: *const u8, b_scale_ptr: *const f32,
+        c_bf16: *mut Bf16,
+    ) -> i32;
+    pub fn tm_moe_fp8_fwd_group(
+        e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
+        x_fp8_u8: *const u8, x_scale_ptr: *const f32,
+        w_fp8_u8: *const u8, w_scales: *const f32,
+        y_bf16: *mut Bf16,
+    ) -> i32;
+    pub fn tm_moe_fp8_bwd_group(
+        e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
+        dy_fp8_u8: *const u8, dy_scale_ptr: *const f32,
+        x_fp8_u8: *const u8, x_scale_ptr: *const f32,
+        w_fp8_u8: *const u8, w_scales: *const f32,
+        dx_bf16: *mut Bf16,
+        m_q_all: *mut i8, m_s_all: *mut Bf16,
+        beta_m: f32, is_first: i32, use_sr: i32, seed_base: u32,
+    ) -> i32;
+
+    pub fn tm_moe_route_fwd_pad(
+        logits: *const f32, expert_bias: *const f32,
+        topk_idx: *mut i32, topk_gates: *mut f32, raw_scores: *mut f32,
+        meta_2e: *mut i32, cursors: *mut i32, step_counts: *mut f32,
+        sorted_toks: *mut i32, sorted_slot: *mut i32, sorted_gates: *mut f32, tok_to_pos: *mut i32,
+        n_tok: i32, e: i32, k: i32, align: i32, n_pad_cap: i32, record_step: i32,
+    );
+    pub fn tm_moe_gather_bf16_pad(src: *const Bf16, sorted_toks: *const i32, dst: *mut Bf16, n_rows: i32, d: i32);
+    pub fn tm_moe_scatter_add_tok(
+        y_exp: *const Bf16, tok_to_pos: *const i32, topk_gates: *const f32,
+        out_bf16: *mut Bf16, n_tok: i32, k: i32, d: i32,
+    );
+    pub fn tm_moe_scatter_bwd_pad(
+        drouted: *const Bf16, y_exp: *const Bf16,
+        sorted_toks: *const i32, sorted_slot: *const i32, sorted_gates: *const f32,
+        dy_exp: *mut Bf16, d_topk_gates: *mut f32, n_rows: i32, d: i32,
+    );
+    pub fn tm_moe_gather_bwd_tok(
+        dx_exp: *const Bf16, tok_to_pos: *const i32,
+        dx_bf16: *mut Bf16, n_tok: i32, k: i32, d: i32,
+    );
+    pub fn tm_moe_router_bwd(
+        topk_idx: *const i32, raw_scores: *const f32, topk_gates: *const f32, d_topk_gates: *const f32,
+        d_logits_bf16: *mut Bf16, n_tok: i32, e: i32, k: i32,
+    );
+}

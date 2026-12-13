@@ -1,0 +1,1836 @@
+mod muon_ffi;
+
+use muon_ffi::*;
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::Instant;
+
+// ============================================================================
+// Minimal RAII GPU Buffer + Fast Deterministic PRNG (xoshiro256** + Box-Muller)
+// ============================================================================
+struct GpuBuf<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T> GpuBuf<T> {
+    fn alloc(len: usize) -> Self {
+        let bytes = len.max(1) * std::mem::size_of::<T>();
+        let ptr = unsafe { tm_malloc(bytes) } as *mut T;
+        assert!(!ptr.is_null(), "GPU alloc failed ({bytes} bytes)");
+        Self { ptr, len }
+    }
+    fn alloc_zero(len: usize) -> Self {
+        let b = Self::alloc(len);
+        b.zero();
+        b
+    }
+    fn zero(&self) {
+        if self.len > 0 {
+            unsafe {
+                tm_memset_zero(self.ptr as *mut c_void, self.len * std::mem::size_of::<T>());
+            }
+        }
+    }
+    fn copy_from_host(&self, src: &[T]) {
+        assert!(src.len() <= self.len);
+        if !src.is_empty() {
+            unsafe {
+                tm_h2d(
+                    self.ptr as *mut c_void,
+                    src.as_ptr() as *const c_void,
+                    src.len() * std::mem::size_of::<T>(),
+                );
+            }
+        }
+    }
+    fn copy_to_host(&self, dst: &mut [T]) {
+        assert!(dst.len() <= self.len);
+        if !dst.is_empty() {
+            unsafe {
+                tm_d2h(
+                    dst.as_mut_ptr() as *mut c_void,
+                    self.ptr as *const c_void,
+                    dst.len() * std::mem::size_of::<T>(),
+                );
+                tm_sync();
+            }
+        }
+    }
+    fn bytes(&self) -> usize {
+        self.len * std::mem::size_of::<T>()
+    }
+}
+
+impl<T> Drop for GpuBuf<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { tm_free(self.ptr as *mut c_void); }
+            self.ptr = std::ptr::null_mut();
+        }
+    }
+}
+
+struct Rng {
+    s: u64,
+}
+impl Rng {
+    fn new(seed: u64) -> Self { Self { s: seed.wrapping_add(0x9E3779B97F4A7C15) } }
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut z = self.s;
+        self.s = self.s.wrapping_add(0x9E3779B97F4A7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+        z ^ (z >> 31)
+    }
+    #[inline]
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32 + 0.5) * (1.0 / 16777216.0)
+    }
+    #[inline]
+    fn normal(&mut self, std: f32) -> f32 {
+        let u1 = self.next_f32().max(1e-7);
+        let u2 = self.next_f32();
+        (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos() * std
+    }
+    fn fill_bf16_normal(&mut self, buf: &GpuBuf<Bf16>, std: f32) {
+        let chunk = 4_000_000usize.min(buf.len);
+        let mut host = vec![Bf16(0); chunk];
+        let mut off = 0usize;
+        while off < buf.len {
+            let n = (buf.len - off).min(chunk);
+            for i in 0..n {
+                host[i] = Bf16::from_f32(self.normal(std));
+            }
+            unsafe {
+                tm_h2d(
+                    buf.ptr.add(off) as *mut c_void,
+                    host.as_ptr() as *const c_void,
+                    n * 2,
+                );
+            }
+            off += n;
+        }
+    }
+}
+
+// ============================================================================
+// Parameter Containers: Zero-G Muon (BF16 3.016 B/p | Native FP8-SR 2.016 B/p) + Adam
+// ============================================================================
+struct MuonParam {
+    w: GpuBuf<Bf16>,     // 2.0 B/p
+    m_q: GpuBuf<i8>,     // 1.0 B/p
+    m_s: GpuBuf<Bf16>,   // 0.0156 B/p (block=128)
+    rows: usize,
+    cols: usize,
+    chunks: usize,
+}
+impl MuonParam {
+    fn new(rows: usize, cols: usize, chunks: usize, std: f32, rng: &mut Rng) -> Self {
+        let n = rows * cols;
+        let w = GpuBuf::<Bf16>::alloc(n);
+        rng.fill_bf16_normal(&w, std);
+        let n_blk = (n + 127) / 128;
+        Self {
+            w,
+            m_q: GpuBuf::alloc_zero(n),
+            m_s: GpuBuf::alloc_zero(n_blk),
+            rows,
+            cols,
+            chunks,
+        }
+    }
+    fn state_bytes(&self) -> usize { self.w.bytes() + self.m_q.bytes() + self.m_s.bytes() }
+    fn numel(&self) -> usize { self.rows * self.cols }
+}
+
+enum ExpertWeights {
+    Bf16(GpuBuf<Bf16>),                      // 2.0 B/p
+    Fp8 { w: GpuBuf<u8>, scales: GpuBuf<f32> }, // 1.0001 B/p native Blackwell FP8 E4M3!
+}
+
+struct MuonExpertParam {
+    weights: ExpertWeights,
+    m_q: GpuBuf<i8>,     // 1.0 B/p
+    m_s: GpuBuf<Bf16>,   // 0.0156 B/p
+    n_experts: usize,
+    rows_per_exp: usize,
+    cols_per_exp: usize,
+    chunks_per_exp: usize,
+}
+impl MuonExpertParam {
+    fn new(
+        n_experts: usize, rows_per_exp: usize, cols_per_exp: usize, chunks_per_exp: usize,
+        std: f32, fp8_experts: bool, rng: &mut Rng, tmp_amax: &GpuBuf<f32>,
+    ) -> Self {
+        let e_elems = rows_per_exp * cols_per_exp;
+        let total = n_experts * e_elems;
+        let weights = if fp8_experts {
+            let w_fp8 = GpuBuf::<u8>::alloc(total);
+            let scales = GpuBuf::<f32>::alloc(n_experts);
+            // Init expert-by-expert (or small batch) so we NEVER allocate a full BF16 copy!
+            let batch_e = (16_000_000usize / e_elems).clamp(1, n_experts);
+            let tmp_bf16 = GpuBuf::<Bf16>::alloc(batch_e * e_elems);
+            let mut e0 = 0;
+            while e0 < n_experts {
+                let ne = (n_experts - e0).min(batch_e);
+                let slice_elems = ne * e_elems;
+                let mut host = vec![Bf16(0); slice_elems];
+                for x in &mut host { *x = Bf16::from_f32(rng.normal(std)); }
+                unsafe {
+                    tm_h2d(tmp_bf16.ptr as *mut c_void, host.as_ptr() as *const c_void, slice_elems * 2);
+                    tm_init_fp8_experts_from_bf16(
+                        tmp_bf16.ptr,
+                        w_fp8.ptr.add(e0 * e_elems),
+                        scales.ptr.add(e0),
+                        tmp_amax.ptr,
+                        ne as i32,
+                        e_elems as i64,
+                    );
+                    tm_sync();
+                }
+                e0 += ne;
+            }
+            ExpertWeights::Fp8 { w: w_fp8, scales }
+        } else {
+            let w = GpuBuf::<Bf16>::alloc(total);
+            rng.fill_bf16_normal(&w, std);
+            ExpertWeights::Bf16(w)
+        };
+        let n_blk = (total + 127) / 128;
+        Self {
+            weights,
+            m_q: GpuBuf::alloc_zero(total),
+            m_s: GpuBuf::alloc_zero(n_blk),
+            n_experts,
+            rows_per_exp,
+            cols_per_exp,
+            chunks_per_exp,
+        }
+    }
+    fn numel(&self) -> usize { self.n_experts * self.rows_per_exp * self.cols_per_exp }
+    fn state_bytes(&self) -> usize {
+        let wb = match &self.weights {
+            ExpertWeights::Bf16(b) => b.bytes(),
+            ExpertWeights::Fp8 { w, scales } => w.bytes() + scales.bytes(),
+        };
+        wb + self.m_q.bytes() + self.m_s.bytes()
+    }
+}
+
+struct AdamParam {
+    w: GpuBuf<Bf16>,
+    g: GpuBuf<f32>,  // f32 grad accum (only for small embed/head/router/1D params)
+    m: GpuBuf<Bf16>,
+    v: GpuBuf<Bf16>,
+    wd: f32,
+}
+impl AdamParam {
+    fn new_normal(len: usize, std: f32, wd: f32, rng: &mut Rng) -> Self {
+        let w = GpuBuf::<Bf16>::alloc(len);
+        rng.fill_bf16_normal(&w, std);
+        Self { w, g: GpuBuf::alloc_zero(len), m: GpuBuf::alloc_zero(len), v: GpuBuf::alloc_zero(len), wd }
+    }
+    fn new_const(len: usize, val: f32, wd: f32) -> Self {
+        let w = GpuBuf::<Bf16>::alloc(len);
+        let host = vec![Bf16::from_f32(val); len];
+        w.copy_from_host(&host);
+        Self { w, g: GpuBuf::alloc_zero(len), m: GpuBuf::alloc_zero(len), v: GpuBuf::alloc_zero(len), wd }
+    }
+    fn state_bytes(&self) -> usize { self.w.bytes() + self.g.bytes() + self.m.bytes() + self.v.bytes() }
+    fn numel(&self) -> usize { self.w.len }
+}
+
+// ============================================================================
+// Model Config & Architecture (Dense 135M | MoE 518M-A135M | MoE 10.2B-A1.15B)
+// ============================================================================
+#[derive(Clone, Debug)]
+struct Config {
+    preset: String,
+    vocab: usize,
+    d: usize,
+    l: usize,
+    h: usize,
+    hd: usize,
+    d_ff: usize,        // dense FFN width (when n_experts == 0)
+    d_shared: usize,    // MoE shared expert width
+    d_exp: usize,       // MoE routed expert width
+    n_experts: usize,   // 0 = dense
+    top_k: usize,
+    seq_len: usize,
+    mb: usize,
+    grad_accum: usize,
+    tied_embed: bool,
+    qk_norm: bool,
+    v_resid: bool,
+    fp8_gemm: bool,
+    fp8_experts: bool,
+    grad_ckpt: bool,
+    lr: f32,
+    min_lr: f32,
+    muon_lr: f32,
+    muon_wd: f32,
+    muon_beta: f32,
+    momentum_sr: bool,
+    bias_gamma: f32,
+    warmup: usize,
+    steps: usize,
+    seed: u64,
+}
+
+impl Config {
+    fn from_preset(preset: &str) -> Self {
+        match preset {
+            "135m" => Self {
+                preset: "135m".into(),
+                vocab: 32768, d: 768, l: 12, h: 12, hd: 64,
+                d_ff: 2048, d_shared: 0, d_exp: 0, n_experts: 0, top_k: 0,
+                seq_len: 512, mb: 16, grad_accum: 4,
+                tied_embed: false, qk_norm: true, v_resid: true,
+                fp8_gemm: false, fp8_experts: false, grad_ckpt: false,
+                lr: 6e-4, min_lr: 6e-5, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90,
+                momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
+            },
+            "moe-518m" => Self {
+                preset: "moe-518m".into(),
+                vocab: 32768, d: 768, l: 12, h: 12, hd: 64,
+                d_ff: 0, d_shared: 512, d_exp: 512, n_experts: 30, top_k: 3,
+                seq_len: 512, mb: 16, grad_accum: 4,
+                tied_embed: false, qk_norm: true, v_resid: true,
+                fp8_gemm: false, fp8_experts: false, grad_ckpt: false,
+                lr: 6e-4, min_lr: 6e-5, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90,
+                momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
+            },
+            "moe-10b" => Self {
+                preset: "moe-10b".into(),
+                vocab: 32768, d: 2048, l: 24, h: 16, hd: 128,
+                d_ff: 0, d_shared: 512, d_exp: 1024, n_experts: 64, top_k: 4,
+                seq_len: 1024, mb: 4, grad_accum: 4,
+                tied_embed: true, qk_norm: true, v_resid: true,
+                fp8_gemm: true, fp8_experts: true, grad_ckpt: true,
+                lr: 3e-4, min_lr: 3e-5, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90,
+                momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 10, seed: 12345,
+            },
+            other => panic!("Unknown preset '{other}'. Use: 135m | moe-518m | moe-10b"),
+        }
+    }
+}
+
+struct LayerParams {
+    n1: AdamParam,
+    wqkv: MuonParam,
+    wo: MuonParam,
+    v_lam: Option<AdamParam>,
+    n2: AdamParam,
+    // Dense FFN (when n_experts == 0)
+    w13: Option<MuonParam>,
+    w2: Option<MuonParam>,
+    // MoE FFN (when n_experts > 0)
+    sh_w13: Option<MuonParam>,
+    sh_w2: Option<MuonParam>,
+    router: Option<AdamParam>,
+    expert_bias: Option<GpuBuf<f32>>,
+    step_counts: Option<GpuBuf<f32>>,
+    exp_up: Option<MuonExpertParam>,
+    exp_down: Option<MuonExpertParam>,
+}
+
+struct LayerActs {
+    x_in: GpuBuf<Bf16>,
+    h_n1: GpuBuf<Bf16>,
+    n1_inv: GpuBuf<f32>,
+    qkv: GpuBuf<Bf16>,
+    q: GpuBuf<Bf16>,
+    k: GpuBuf<Bf16>,
+    v: GpuBuf<Bf16>,
+    q_inv: GpuBuf<f32>,
+    k_inv: GpuBuf<f32>,
+    attn_o: GpuBuf<Bf16>,
+    lse: GpuBuf<f32>,
+    x_mid: GpuBuf<Bf16>,
+    h_n2: GpuBuf<Bf16>,
+    n2_inv: GpuBuf<f32>,
+    // Dense or Shared FFN acts
+    gu: GpuBuf<Bf16>,
+    z_ff: GpuBuf<Bf16>,
+    // MoE routing acts (empty if dense)
+    router_logits: Option<GpuBuf<f32>>,
+    topk_idx: Option<GpuBuf<i32>>,
+    topk_gates: Option<GpuBuf<f32>>,
+    raw_scores: Option<GpuBuf<f32>>,
+    meta_2e: Option<GpuBuf<i32>>,     // [0..E] counts, [E..2E] padded end offsets (1 single D2H!)
+    cursors: Option<GpuBuf<i32>>,
+    sorted_toks: Option<GpuBuf<i32>>,
+    sorted_slot: Option<GpuBuf<i32>>,
+    sorted_gates: Option<GpuBuf<f32>>,
+    tok_to_pos: Option<GpuBuf<i32>>,  // [n_tok * K] -> row in padded expert buffer (zero-atomic scatter!)
+    z_in_exp: Option<GpuBuf<Bf16>>,   // BF16 path (or None when fp8_experts)
+    z_in_fp8: Option<GpuBuf<u8>>,     // Tensor-wide FP8 z_in (reused in fwd up + bwd dW_up!)
+    z_in_s3: Option<GpuBuf<f32>>,
+    gu_exp: Option<GpuBuf<Bf16>>,
+    h_exp: Option<GpuBuf<Bf16>>,      // BF16 path (or None when fp8_experts)
+    h_fp8: Option<GpuBuf<u8>>,        // Tensor-wide FP8 h_exp (reused in fwd down + bwd dW_down!)
+    h_s3: Option<GpuBuf<f32>>,
+    y_exp: Option<GpuBuf<Bf16>>,
+    meta_host: Vec<i32>,
+    n_pad_cap: usize,
+    n_pad_cur: usize,
+}
+
+impl LayerActs {
+    fn new(cfg: &Config) -> Self {
+        let n_tok = cfg.mb * cfg.seq_len;
+        let bht = cfg.mb * cfg.h * cfg.seq_len;
+        let d_ff_act = if cfg.n_experts > 0 { cfg.d_shared } else { cfg.d_ff };
+        let is_moe = cfg.n_experts > 0;
+        let n_assign = n_tok * cfg.top_k;
+        let n_pad_cap = if is_moe && cfg.fp8_experts { n_assign + 16 * cfg.n_experts } else { n_assign };
+        let use_fp8_act = is_moe && cfg.fp8_experts;
+        Self {
+            x_in: GpuBuf::alloc(n_tok * cfg.d),
+            h_n1: GpuBuf::alloc(n_tok * cfg.d),
+            n1_inv: GpuBuf::alloc(n_tok),
+            qkv: GpuBuf::alloc(n_tok * 3 * cfg.d),
+            q: GpuBuf::alloc(n_tok * cfg.d),
+            k: GpuBuf::alloc(n_tok * cfg.d),
+            v: GpuBuf::alloc(n_tok * cfg.d),
+            q_inv: GpuBuf::alloc(bht),
+            k_inv: GpuBuf::alloc(bht),
+            attn_o: GpuBuf::alloc(n_tok * cfg.d),
+            lse: GpuBuf::alloc(bht),
+            x_mid: GpuBuf::alloc(n_tok * cfg.d),
+            h_n2: GpuBuf::alloc(n_tok * cfg.d),
+            n2_inv: GpuBuf::alloc(n_tok),
+            gu: GpuBuf::alloc(n_tok * 2 * d_ff_act),
+            z_ff: GpuBuf::alloc(n_tok * d_ff_act),
+            router_logits: is_moe.then(|| GpuBuf::alloc(n_tok * cfg.n_experts)),
+            topk_idx: is_moe.then(|| GpuBuf::alloc(n_assign)),
+            topk_gates: is_moe.then(|| GpuBuf::alloc(n_assign)),
+            raw_scores: is_moe.then(|| GpuBuf::alloc(n_assign)),
+            meta_2e: is_moe.then(|| GpuBuf::alloc(2 * cfg.n_experts)),
+            cursors: is_moe.then(|| GpuBuf::alloc(cfg.n_experts)),
+            sorted_toks: is_moe.then(|| GpuBuf::alloc(n_pad_cap)),
+            sorted_slot: is_moe.then(|| GpuBuf::alloc(n_pad_cap)),
+            sorted_gates: is_moe.then(|| GpuBuf::alloc(n_pad_cap)),
+            tok_to_pos: is_moe.then(|| GpuBuf::alloc(n_assign)),
+            z_in_exp: (is_moe && !use_fp8_act).then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            z_in_fp8: use_fp8_act.then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            z_in_s3: use_fp8_act.then(|| GpuBuf::alloc(4)),
+            gu_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * 2 * cfg.d_exp)),
+            h_exp: (is_moe && !use_fp8_act).then(|| GpuBuf::alloc(n_pad_cap * cfg.d_exp)),
+            h_fp8: use_fp8_act.then(|| GpuBuf::alloc(n_pad_cap * cfg.d_exp)),
+            h_s3: use_fp8_act.then(|| GpuBuf::alloc(4)),
+            y_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            meta_host: vec![0; 2 * cfg.n_experts],
+            n_pad_cap,
+            n_pad_cur: n_assign,
+        }
+    }
+}
+
+struct Workspace {
+    x_cur: GpuBuf<Bf16>,
+    h_final: GpuBuf<Bf16>,
+    norm_f_inv: GpuBuf<f32>,
+    v0: GpuBuf<Bf16>,
+    dv0_acc: GpuBuf<f32>,
+    dx: GpuBuf<Bf16>,
+    tmp1: GpuBuf<Bf16>,
+    tmp2: GpuBuf<Bf16>,
+    dq: GpuBuf<Bf16>,
+    dk: GpuBuf<Bf16>,
+    dv: GpuBuf<Bf16>,
+    dqkv: GpuBuf<Bf16>,
+    attn_d_tmp: GpuBuf<f32>,
+    dgu: GpuBuf<Bf16>,
+    dz_ff: GpuBuf<Bf16>,
+    // Shared transient single-matrix grad buffer (reused for ALL Muon weights -> ZERO persistent G!)
+    dw_scratch: GpuBuf<Bf16>,
+    // MoE transient workspaces (reused across all layers -> minimal VRAM, zero atomic buffers!)
+    dy_exp: Option<GpuBuf<Bf16>>,
+    dh_exp: Option<GpuBuf<Bf16>>,
+    dgu_exp: Option<GpuBuf<Bf16>>,
+    dx_exp: Option<GpuBuf<Bf16>>,
+    d_topk_gates: Option<GpuBuf<f32>>,
+    d_router_logits: Option<GpuBuf<Bf16>>,
+    // Tensor-wide FP8 transient staging for MoE forward & backward
+    moe_bf16_stage: Option<GpuBuf<Bf16>>,
+    moe_fp8_dy: Option<GpuBuf<u8>>,
+    moe_s3_dy: Option<GpuBuf<f32>>,
+    moe_fp8_dgu: Option<GpuBuf<u8>>,
+    moe_s3_dgu: Option<GpuBuf<f32>>,
+    // Chunked CE logits scratch (2048 x V)
+    ce_chunk: usize,
+    ce_logits: GpuBuf<Bf16>,
+    loss_sum: GpuBuf<f32>,
+    grad_norm_sq: GpuBuf<f32>,
+    // Newton-Schulz bounded scratch (< 64 MiB even on 10B MoE!)
+    ns_max_elems: usize,
+    ns_u: GpuBuf<Bf16>,
+    ns_x: GpuBuf<Bf16>,
+    ns_a: GpuBuf<Bf16>,
+    ns_a2: GpuBuf<Bf16>,
+    tmp_amax: GpuBuf<f32>,
+    // Token ID buffers
+    ids_x: GpuBuf<i32>,
+    ids_y: GpuBuf<i32>,
+}
+
+struct Model {
+    cfg: Config,
+    embed: AdamParam,
+    lm_head: Option<AdamParam>, // None if tied_embed
+    lm_bias: AdamParam,
+    norm_f: AdamParam,
+    layers: Vec<LayerParams>,
+    // Either L full LayerActs (no grad_ckpt) OR 1 shared LayerActs + L saved x_in checkpoints!
+    acts: Vec<LayerActs>,
+    ckpt_x_in: Vec<GpuBuf<Bf16>>,
+    ws: Workspace,
+    sr_seed: u32,
+    adam_step: usize,
+}
+
+impl Model {
+    fn new(cfg: Config) -> Self {
+        let mut rng = Rng::new(cfg.seed);
+        let n_tok = cfg.mb * cfg.seq_len;
+        let bht = cfg.mb * cfg.h * cfg.seq_len;
+        let res_std = 0.02f32 / ((2 * cfg.l) as f32).sqrt();
+        let tmp_amax = GpuBuf::<f32>::alloc(cfg.n_experts.max(64));
+
+        let embed = AdamParam::new_normal(cfg.vocab * cfg.d, 0.02, 0.1, &mut rng);
+        let lm_head = (!cfg.tied_embed).then(|| AdamParam::new_normal(cfg.vocab * cfg.d, 0.02, 0.1, &mut rng));
+        let lm_bias = AdamParam::new_const(cfg.vocab, 0.0, 0.0);
+        let norm_f = AdamParam::new_const(cfg.d, 1.0, 0.0);
+
+        let mut layers = Vec::with_capacity(cfg.l);
+        for i in 0..cfg.l {
+            let n1 = AdamParam::new_const(cfg.d, 1.0, 0.0);
+            let wqkv = MuonParam::new(3 * cfg.d, cfg.d, 3, 0.02, &mut rng);
+            let wo = MuonParam::new(cfg.d, cfg.d, 1, res_std, &mut rng);
+            let v_lam = (cfg.v_resid && i > 0).then(|| AdamParam::new_const(1, 0.0, 0.0));
+            let n2 = AdamParam::new_const(cfg.d, 1.0, 0.0);
+            if cfg.n_experts == 0 {
+                let w13 = MuonParam::new(2 * cfg.d_ff, cfg.d, 2, 0.02, &mut rng);
+                let w2 = MuonParam::new(cfg.d, cfg.d_ff, 1, res_std, &mut rng);
+                layers.push(LayerParams {
+                    n1, wqkv, wo, v_lam, n2,
+                    w13: Some(w13), w2: Some(w2),
+                    sh_w13: None, sh_w2: None, router: None, expert_bias: None, step_counts: None,
+                    exp_up: None, exp_down: None,
+                });
+            } else {
+                let sh_w13 = MuonParam::new(2 * cfg.d_shared, cfg.d, 2, 0.02, &mut rng);
+                let sh_w2 = MuonParam::new(cfg.d, cfg.d_shared, 1, res_std, &mut rng);
+                let router = AdamParam::new_normal(cfg.n_experts * cfg.d, 0.02, 0.1, &mut rng);
+                let expert_bias = GpuBuf::alloc_zero(cfg.n_experts);
+                let step_counts = GpuBuf::alloc_zero(cfg.n_experts);
+                let exp_up = MuonExpertParam::new(
+                    cfg.n_experts, 2 * cfg.d_exp, cfg.d, 2, 0.02, cfg.fp8_experts, &mut rng, &tmp_amax
+                );
+                let exp_down = MuonExpertParam::new(
+                    cfg.n_experts, cfg.d, cfg.d_exp, 1, res_std, cfg.fp8_experts, &mut rng, &tmp_amax
+                );
+                layers.push(LayerParams {
+                    n1, wqkv, wo, v_lam, n2,
+                    w13: None, w2: None,
+                    sh_w13: Some(sh_w13), sh_w2: Some(sh_w2),
+                    router: Some(router), expert_bias: Some(expert_bias), step_counts: Some(step_counts),
+                    exp_up: Some(exp_up), exp_down: Some(exp_down),
+                });
+            }
+        }
+
+        let acts = if cfg.grad_ckpt {
+            vec![LayerActs::new(&cfg)]
+        } else {
+            (0..cfg.l).map(|_| LayerActs::new(&cfg)).collect()
+        };
+        let ckpt_x_in = if cfg.grad_ckpt {
+            (0..cfg.l).map(|_| GpuBuf::alloc(n_tok * cfg.d)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let d_ff_act = if cfg.n_experts > 0 { cfg.d_shared } else { cfg.d_ff };
+        let max_dw = (3 * cfg.d * cfg.d)
+            .max(2 * cfg.d_ff * cfg.d)
+            .max(2 * cfg.d_exp * cfg.d)
+            .max(2 * cfg.d_shared * cfg.d);
+        let is_moe = cfg.n_experts > 0;
+        let n_assign = n_tok * cfg.top_k;
+        let n_pad_cap = if is_moe && cfg.fp8_experts { n_assign + 16 * cfg.n_experts } else { n_assign };
+        let use_fp8_exp = is_moe && cfg.fp8_experts;
+        let ce_chunk = 2048usize.min(n_tok);
+        let ns_max_elems = 16_000_000usize;
+        let max_m = cfg.d.max(cfg.d_ff).max(cfg.d_exp);
+        // NS5 A/A2 buffer: worst-case batch * m * m <= 16M elems
+        let ns_a_elems = (ns_max_elems / max_m.max(1)).max(1) * max_m.min(cfg.d) * max_m.min(cfg.d);
+        let ns_a_elems = ns_a_elems.clamp(max_m * max_m, 16_000_000);
+
+        let ws = Workspace {
+            x_cur: GpuBuf::alloc(n_tok * cfg.d),
+            h_final: GpuBuf::alloc(n_tok * cfg.d),
+            norm_f_inv: GpuBuf::alloc(n_tok),
+            v0: GpuBuf::alloc(n_tok * cfg.d),
+            dv0_acc: GpuBuf::alloc_zero(n_tok * cfg.d),
+            dx: GpuBuf::alloc(n_tok * cfg.d),
+            tmp1: GpuBuf::alloc(n_tok * cfg.d),
+            tmp2: GpuBuf::alloc(1),
+            dq: GpuBuf::alloc(n_tok * cfg.d),
+            dk: GpuBuf::alloc(n_tok * cfg.d),
+            dv: GpuBuf::alloc(n_tok * cfg.d),
+            dqkv: GpuBuf::alloc(n_tok * 3 * cfg.d),
+            attn_d_tmp: GpuBuf::alloc(bht),
+            dgu: GpuBuf::alloc(n_tok * 2 * d_ff_act),
+            dz_ff: GpuBuf::alloc(n_tok * d_ff_act),
+            dw_scratch: GpuBuf::alloc(max_dw),
+            dy_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            dh_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * cfg.d_exp)),
+            dgu_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * 2 * cfg.d_exp)),
+            dx_exp: is_moe.then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            d_topk_gates: is_moe.then(|| GpuBuf::alloc(n_assign)),
+            d_router_logits: is_moe.then(|| GpuBuf::alloc(n_tok * cfg.n_experts)),
+            moe_bf16_stage: use_fp8_exp.then(|| GpuBuf::alloc(n_pad_cap * cfg.d.max(cfg.d_exp))),
+            moe_fp8_dy: use_fp8_exp.then(|| GpuBuf::alloc(n_pad_cap * cfg.d)),
+            moe_s3_dy: use_fp8_exp.then(|| GpuBuf::alloc(4)),
+            moe_fp8_dgu: use_fp8_exp.then(|| GpuBuf::alloc(n_pad_cap * 2 * cfg.d_exp)),
+            moe_s3_dgu: use_fp8_exp.then(|| GpuBuf::alloc(4)),
+            ce_chunk,
+            ce_logits: GpuBuf::alloc(ce_chunk * cfg.vocab),
+            loss_sum: GpuBuf::alloc_zero(1),
+            grad_norm_sq: GpuBuf::alloc_zero(1),
+            ns_max_elems,
+            ns_u: GpuBuf::alloc(ns_max_elems),
+            ns_x: GpuBuf::alloc(ns_max_elems),
+            ns_a: GpuBuf::alloc(ns_a_elems),
+            ns_a2: GpuBuf::alloc(ns_a_elems),
+            tmp_amax,
+            ids_x: GpuBuf::alloc(n_tok),
+            ids_y: GpuBuf::alloc(n_tok),
+        };
+
+        let sr_seed = cfg.seed as u32;
+        Self { cfg, embed, lm_head, lm_bias, norm_f, layers, acts, ckpt_x_in, ws, sr_seed, adam_step: 0 }
+    }
+
+    #[inline]
+    fn next_seed(&mut self) -> u32 {
+        self.sr_seed = self.sr_seed.wrapping_add(0x9E3779B9);
+        self.sr_seed
+    }
+
+    fn gemm(&self, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32,
+            a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32, beta: f32, c: *mut Bf16, ldc: i32) {
+        let rc = unsafe {
+            if self.cfg.fp8_gemm {
+                tm_gemm_fp8_bf16(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+            } else {
+                tm_gemm_bf16(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+            }
+        };
+        assert_eq!(rc, 0, "GEMM failed (rc={rc}, m={m}, n={n}, k={k})");
+    }
+
+    fn print_memory_summary(&self) {
+        let mut muon_n = 0usize;
+        let mut muon_b = 0usize;
+        let mut exp_n = 0usize;
+        let mut exp_b = 0usize;
+        let mut adam_n = self.embed.numel() + self.lm_bias.numel() + self.norm_f.numel();
+        let mut adam_b = self.embed.state_bytes() + self.lm_bias.state_bytes() + self.norm_f.state_bytes();
+        if let Some(h) = &self.lm_head { adam_n += h.numel(); adam_b += h.state_bytes(); }
+        for l in &self.layers {
+            adam_n += l.n1.numel() + l.n2.numel();
+            adam_b += l.n1.state_bytes() + l.n2.state_bytes();
+            if let Some(v) = &l.v_lam { adam_n += v.numel(); adam_b += v.state_bytes(); }
+            if let Some(r) = &l.router { adam_n += r.numel(); adam_b += r.state_bytes(); }
+            for mp in [&l.wqkv, &l.wo] { muon_n += mp.numel(); muon_b += mp.state_bytes(); }
+            if let Some(w) = &l.w13 { muon_n += w.numel(); muon_b += w.state_bytes(); }
+            if let Some(w) = &l.w2  { muon_n += w.numel(); muon_b += w.state_bytes(); }
+            if let Some(w) = &l.sh_w13 { muon_n += w.numel(); muon_b += w.state_bytes(); }
+            if let Some(w) = &l.sh_w2  { muon_n += w.numel(); muon_b += w.state_bytes(); }
+            if let Some(e) = &l.exp_up   { exp_n += e.numel(); exp_b += e.state_bytes(); }
+            if let Some(e) = &l.exp_down { exp_n += e.numel(); exp_b += e.state_bytes(); }
+        }
+        let total_p = adam_n + muon_n + exp_n;
+        let active_p = if self.cfg.n_experts > 0 {
+            total_p - exp_n + (exp_n * self.cfg.top_k / self.cfg.n_experts)
+        } else {
+            total_p
+        };
+        let mut free_b = 0usize;
+        let mut tot_b = 0usize;
+        unsafe { tm_mem_info(&mut free_b, &mut tot_b); }
+        let used_gib = (tot_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+        println!(
+            "[tsuki-muon {}] total={:.2}M active={:.2}M | fp8_gemm={} fp8_experts={} grad_ckpt={}",
+            self.cfg.preset, total_p as f64 / 1e6, active_p as f64 / 1e6,
+            self.cfg.fp8_gemm, self.cfg.fp8_experts, self.cfg.grad_ckpt
+        );
+        println!(
+            "  [Static VRAM] DenseMuon={:.3} B/p ({:.2}M) | Experts={:.3} B/p ({:.2}M) | Adam={:.2} MiB | TotalStatic={:.2} GiB | LiveGPUUsed={:.2} GiB",
+            muon_b as f64 / muon_n.max(1) as f64, muon_n as f64 / 1e6,
+            if exp_n > 0 { exp_b as f64 / exp_n as f64 } else { 0.0 }, exp_n as f64 / 1e6,
+            adam_b as f64 / 1048576.0,
+            (muon_b + exp_b + adam_b) as f64 / (1024.0 * 1024.0 * 1024.0),
+            used_gib,
+        );
+    }
+
+    fn zero_adam_grads(&self) {
+        self.embed.g.zero();
+        if let Some(h) = &self.lm_head { h.g.zero(); }
+        self.lm_bias.g.zero();
+        self.norm_f.g.zero();
+        for l in &self.layers {
+            l.n1.g.zero();
+            l.n2.g.zero();
+            if let Some(v) = &l.v_lam { v.g.zero(); }
+            if let Some(r) = &l.router { r.g.zero(); }
+        }
+    }
+
+    fn forward_layer(&mut self, li: usize, act_idx: usize, x_in_ptr: *const Bf16, x_out_ptr: *mut Bf16, record_moe_counts: bool) {
+        let cfg = &self.cfg;
+        let n_tok = (cfg.mb * cfg.seq_len) as i32;
+        let d = cfg.d as i32;
+        let (hn1_p, wqkv_p, qkv_p) = {
+            let l = &self.layers[li];
+            let a = &self.acts[act_idx];
+            unsafe {
+                tm_d2d(a.x_in.ptr as *mut c_void, x_in_ptr as *const c_void, (n_tok as usize) * cfg.d * 2);
+                tm_rmsnorm_fwd(a.x_in.ptr, l.n1.w.ptr, a.h_n1.ptr, a.n1_inv.ptr, n_tok, d);
+            }
+            (a.h_n1.ptr, l.wqkv.w.ptr, a.qkv.ptr)
+        };
+        // qkv = h_n1 @ wqkv^T
+        self.gemm(0, 1, n_tok, 3 * d, d, 1.0, hn1_p, d, wqkv_p, d, 0.0, qkv_p, 3 * d);
+        let a = &mut self.acts[act_idx];
+        let l = &self.layers[li];
+        let v_lam_ptr = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
+        unsafe {
+            tm_qkv_rope_qknorm_vresid_fwd(
+                a.qkv.ptr, a.q.ptr, a.k.ptr, a.v.ptr, self.ws.v0.ptr, v_lam_ptr,
+                a.q_inv.ptr, a.k_inv.ptr,
+                cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
+                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32,
+            );
+            tm_flash_attn_fwd(a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, a.lse.ptr,
+                              cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32);
+        }
+        // x_mid = x_in + attn_o @ wo^T
+        let a_ptr = self.acts[act_idx].attn_o.ptr;
+        let wo_ptr = self.layers[li].wo.w.ptr;
+        let xmid_ptr = self.acts[act_idx].x_mid.ptr;
+        let xin_ptr = self.acts[act_idx].x_in.ptr;
+        self.gemm(0, 1, n_tok, d, d, 1.0, a_ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+        unsafe {
+            tm_add_bf16(xin_ptr, self.ws.tmp1.ptr, xmid_ptr, (n_tok as i64) * (d as i64));
+            tm_rmsnorm_fwd(xmid_ptr, self.layers[li].n2.w.ptr, self.acts[act_idx].h_n2.ptr, self.acts[act_idx].n2_inv.ptr, n_tok, d);
+        }
+
+        if cfg.n_experts == 0 {
+            let d_ff = cfg.d_ff as i32;
+            let hn2 = self.acts[act_idx].h_n2.ptr;
+            let gu = self.acts[act_idx].gu.ptr;
+            let zff = self.acts[act_idx].z_ff.ptr;
+            let w13 = self.layers[li].w13.as_ref().unwrap().w.ptr;
+            let w2 = self.layers[li].w2.as_ref().unwrap().w.ptr;
+            self.gemm(0, 1, n_tok, 2 * d_ff, d, 1.0, hn2, d, w13, d, 0.0, gu, 2 * d_ff);
+            unsafe { tm_swiglu_fwd(gu, zff, n_tok, d_ff); }
+            self.gemm(0, 1, n_tok, d, d_ff, 1.0, zff, d_ff, w2, d_ff, 0.0, self.ws.tmp1.ptr, d);
+            unsafe { tm_add_bf16(xmid_ptr, self.ws.tmp1.ptr, x_out_ptr, (n_tok as i64) * (d as i64)); }
+        } else {
+            // Shared expert
+            let ds = cfg.d_shared as i32;
+            let hn2 = self.acts[act_idx].h_n2.ptr;
+            let gu = self.acts[act_idx].gu.ptr;
+            let zff = self.acts[act_idx].z_ff.ptr;
+            let sh13 = self.layers[li].sh_w13.as_ref().unwrap().w.ptr;
+            let sh2 = self.layers[li].sh_w2.as_ref().unwrap().w.ptr;
+            self.gemm(0, 1, n_tok, 2 * ds, d, 1.0, hn2, d, sh13, d, 0.0, gu, 2 * ds);
+            unsafe { tm_swiglu_fwd(gu, zff, n_tok, ds); }
+            self.gemm(0, 1, n_tok, d, ds, 1.0, zff, ds, sh2, ds, 0.0, self.ws.tmp1.ptr, d);
+
+            // Router logits [n_tok, E] in FP32 + 16-aligned padded routing (1 single D2H transfer!)
+            let e_cnt = cfg.n_experts as i32;
+            let k_top = cfg.top_k as i32;
+            let r_w = self.layers[li].router.as_ref().unwrap().w.ptr;
+            let r_log = self.acts[act_idx].router_logits.as_ref().unwrap().ptr;
+            let align = if cfg.fp8_experts { 16 } else { 1 };
+            let n_pad_cap = self.acts[act_idx].n_pad_cap as i32;
+            unsafe {
+                tm_gemm_bf16_to_f32(0, 1, n_tok, e_cnt, d, 1.0, hn2, d, r_w, d, 0.0, r_log, e_cnt);
+                let a = &self.acts[act_idx];
+                let l = &self.layers[li];
+                tm_moe_route_fwd_pad(
+                    r_log, l.expert_bias.as_ref().unwrap().ptr,
+                    a.topk_idx.as_ref().unwrap().ptr, a.topk_gates.as_ref().unwrap().ptr,
+                    a.raw_scores.as_ref().unwrap().ptr, a.meta_2e.as_ref().unwrap().ptr,
+                    a.cursors.as_ref().unwrap().ptr, l.step_counts.as_ref().unwrap().ptr,
+                    a.sorted_toks.as_ref().unwrap().ptr, a.sorted_slot.as_ref().unwrap().ptr,
+                    a.sorted_gates.as_ref().unwrap().ptr, a.tok_to_pos.as_ref().unwrap().ptr,
+                    n_tok, e_cnt, k_top, align, n_pad_cap, record_moe_counts as i32,
+                );
+            }
+            // Single D2H copy of [counts[0..E], pad_offs[0..E]] (~256-512 bytes)
+            let n_pad = {
+                let a = &mut self.acts[act_idx];
+                a.meta_2e.as_ref().unwrap().copy_to_host(&mut a.meta_host);
+                let np = a.meta_host[2 * cfg.n_experts - 1] as usize;
+                a.n_pad_cur = np;
+                np
+            };
+            let d_exp = cfg.d_exp as i32;
+            let gu_e_p = self.acts[act_idx].gu_exp.as_ref().unwrap().ptr;
+            let y_e_p = self.acts[act_idx].y_exp.as_ref().unwrap().ptr;
+            let up_elems = (2 * cfg.d_exp) * cfg.d;
+            let dn_elems = cfg.d * cfg.d_exp;
+
+            if cfg.fp8_experts {
+                // 8-STREAM CONCURRENT GROUPED FP8 FORWARD (1 single C++ call for all E experts!)
+                let stage = self.ws.moe_bf16_stage.as_ref().unwrap().ptr;
+                let z_fp8 = self.acts[act_idx].z_in_fp8.as_ref().unwrap().ptr;
+                let z_s3 = self.acts[act_idx].z_in_s3.as_ref().unwrap().ptr;
+                let h_fp8 = self.acts[act_idx].h_fp8.as_ref().unwrap().ptr;
+                let h_s3 = self.acts[act_idx].h_s3.as_ref().unwrap().ptr;
+                let stoks = self.acts[act_idx].sorted_toks.as_ref().unwrap().ptr;
+                let pad_offs_ptr = self.acts[act_idx].meta_host[cfg.n_experts..].as_ptr();
+                unsafe {
+                    tm_moe_gather_bf16_pad(hn2, stoks, stage, n_pad as i32, d);
+                    tm_quant_bf16_to_fp8(stage, z_fp8, z_s3, (n_pad * cfg.d) as i64);
+                    if let ExpertWeights::Fp8 { w, scales } = &self.layers[li].exp_up.as_ref().unwrap().weights {
+                        let rc = tm_moe_fp8_fwd_group(
+                            e_cnt, pad_offs_ptr, 2 * d_exp, d,
+                            z_fp8, z_s3.add(1), w.ptr, scales.ptr, gu_e_p,
+                        );
+                        assert_eq!(rc, 0, "tm_moe_fp8_fwd_group up failed (rc={rc})");
+                    }
+                    tm_swiglu_fwd(gu_e_p, stage, n_pad as i32, d_exp);
+                    tm_quant_bf16_to_fp8(stage, h_fp8, h_s3, (n_pad * cfg.d_exp) as i64);
+                    if let ExpertWeights::Fp8 { w, scales } = &self.layers[li].exp_down.as_ref().unwrap().weights {
+                        let rc = tm_moe_fp8_fwd_group(
+                            e_cnt, pad_offs_ptr, d, d_exp,
+                            h_fp8, h_s3.add(1), w.ptr, scales.ptr, y_e_p,
+                        );
+                        assert_eq!(rc, 0, "tm_moe_fp8_fwd_group down failed (rc={rc})");
+                    }
+                }
+            } else {
+                let z_in_p = self.acts[act_idx].z_in_exp.as_ref().unwrap().ptr;
+                let h_e_p = self.acts[act_idx].h_exp.as_ref().unwrap().ptr;
+                let stoks = self.acts[act_idx].sorted_toks.as_ref().unwrap().ptr;
+                unsafe { tm_moe_gather_bf16_pad(hn2, stoks, z_in_p, n_pad as i32, d); }
+                let mut start_e = 0usize;
+                for e in 0..cfg.n_experts {
+                    let end_e = self.acts[act_idx].meta_host[cfg.n_experts + e] as usize;
+                    let c = (end_e - start_e) as i32;
+                    if c > 0 {
+                        if let ExpertWeights::Bf16(w) = &self.layers[li].exp_up.as_ref().unwrap().weights {
+                            unsafe {
+                                tm_gemm_bf16(0, 1, c, 2 * d_exp, d, 1.0,
+                                    z_in_p.add(start_e * cfg.d), d, w.ptr.add(e * up_elems), d,
+                                    0.0, gu_e_p.add(start_e * 2 * cfg.d_exp), 2 * d_exp);
+                            }
+                        }
+                    }
+                    start_e = end_e;
+                }
+                unsafe { tm_swiglu_fwd(gu_e_p, h_e_p, n_pad as i32, d_exp); }
+                let mut start_e = 0usize;
+                for e in 0..cfg.n_experts {
+                    let end_e = self.acts[act_idx].meta_host[cfg.n_experts + e] as usize;
+                    let c = (end_e - start_e) as i32;
+                    if c > 0 {
+                        if let ExpertWeights::Bf16(w) = &self.layers[li].exp_down.as_ref().unwrap().weights {
+                            unsafe {
+                                tm_gemm_bf16(0, 1, c, d, d_exp, 1.0,
+                                    h_e_p.add(start_e * cfg.d_exp), d_exp, w.ptr.add(e * dn_elems), d_exp,
+                                    0.0, y_e_p.add(start_e * cfg.d), d);
+                            }
+                        }
+                    }
+                    start_e = end_e;
+                }
+            }
+            // ZERO-ATOMIC token-parallel scatter-add directly onto shared expert output (ws.tmp1) + residual!
+            unsafe {
+                let a = &self.acts[act_idx];
+                tm_moe_scatter_add_tok(
+                    y_e_p, a.tok_to_pos.as_ref().unwrap().ptr, a.topk_gates.as_ref().unwrap().ptr,
+                    self.ws.tmp1.ptr, n_tok, k_top, d,
+                );
+                tm_add_bf16(xmid_ptr, self.ws.tmp1.ptr, x_out_ptr, (n_tok as i64) * (d as i64));
+            }
+        }
+    }
+
+    #[inline]
+    fn accum_muon_grad(&mut self, mp_mq: *mut i8, mp_ms: *mut Bf16, n: usize, is_first: bool) {
+        let seed = self.next_seed();
+        unsafe {
+            tm_muon_accum_q8(
+                self.ws.dw_scratch.ptr, mp_mq, mp_ms, n as i64,
+                self.cfg.muon_beta, is_first as i32, self.cfg.momentum_sr as i32, seed,
+            );
+        }
+    }
+
+    fn backward_layer(&mut self, li: usize, is_first: bool) {
+        let act_idx = if self.cfg.grad_ckpt {
+            // Recompute this layer's activations inside acts[0] from ckpt_x_in[li]!
+            let xin = self.ckpt_x_in[li].ptr;
+            let xout_dummy = self.ws.x_cur.ptr;
+            self.forward_layer(li, 0, xin, xout_dummy, false);
+            0
+        } else {
+            li
+        };
+        let cfg = self.cfg.clone();
+        let n_tok = (cfg.mb * cfg.seq_len) as i32;
+        let d = cfg.d as i32;
+
+        // dx currently holds d(x_out) -> split to residual (stays in ws.dx) + FFN branch!
+        if cfg.n_experts == 0 {
+            let d_ff = cfg.d_ff as i32;
+            let zff = self.acts[act_idx].z_ff.ptr;
+            let gu = self.acts[act_idx].gu.ptr;
+            let hn2 = self.acts[act_idx].h_n2.ptr;
+            let w2_ptr = self.layers[li].w2.as_ref().unwrap().w.ptr;
+            let w13_ptr = self.layers[li].w13.as_ref().unwrap().w.ptr;
+            // dz_ff = dx @ w2  (w2 is [d, d_ff])
+            self.gemm(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
+            // dW2 = dx^T @ z_ff -> immediately fold into Muon m_q (zero persistent G!)
+            self.gemm(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, zff, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
+            let (mq, ms, n) = {
+                let p = self.layers[li].w2.as_ref().unwrap();
+                (p.m_q.ptr, p.m_s.ptr, p.numel())
+            };
+            self.accum_muon_grad(mq, ms, n, is_first);
+
+            unsafe { tm_swiglu_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, n_tok, d_ff); }
+            // d_hn2 = dgu @ w13
+            self.gemm(0, 0, n_tok, d, 2 * d_ff, 1.0, self.ws.dgu.ptr, 2 * d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+            // dW13 = dgu^T @ h_n2 -> immediately fold into Muon m_q!
+            self.gemm(1, 0, 2 * d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, 2 * d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+            let (mq, ms, n) = {
+                let p = self.layers[li].w13.as_ref().unwrap();
+                (p.m_q.ptr, p.m_s.ptr, p.numel())
+            };
+            self.accum_muon_grad(mq, ms, n, is_first);
+        } else {
+            // Shared expert backward
+            let ds = cfg.d_shared as i32;
+            let zff = self.acts[act_idx].z_ff.ptr;
+            let gu = self.acts[act_idx].gu.ptr;
+            let hn2 = self.acts[act_idx].h_n2.ptr;
+            let sh2_ptr = self.layers[li].sh_w2.as_ref().unwrap().w.ptr;
+            let sh13_ptr = self.layers[li].sh_w13.as_ref().unwrap().w.ptr;
+            self.gemm(0, 0, n_tok, ds, d, 1.0, self.ws.dx.ptr, d, sh2_ptr, ds, 0.0, self.ws.dz_ff.ptr, ds);
+            self.gemm(1, 0, d, ds, n_tok, 1.0, self.ws.dx.ptr, d, zff, ds, 0.0, self.ws.dw_scratch.ptr, ds);
+            let (mq, ms, n) = { let p = self.layers[li].sh_w2.as_ref().unwrap(); (p.m_q.ptr, p.m_s.ptr, p.numel()) };
+            self.accum_muon_grad(mq, ms, n, is_first);
+            unsafe { tm_swiglu_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, n_tok, ds); }
+            self.gemm(0, 0, n_tok, d, 2 * ds, 1.0, self.ws.dgu.ptr, 2 * ds, sh13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+            self.gemm(1, 0, 2 * ds, d, n_tok, 1.0, self.ws.dgu.ptr, 2 * ds, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+            let (mq, ms, n) = { let p = self.layers[li].sh_w13.as_ref().unwrap(); (p.m_q.ptr, p.m_s.ptr, p.numel()) };
+            self.accum_muon_grad(mq, ms, n, is_first);
+
+            // Routed experts backward!
+            let d_exp = cfg.d_exp as i32;
+            let n_pad = self.acts[act_idx].n_pad_cur;
+            let dy_e = self.ws.dy_exp.as_ref().unwrap().ptr;
+            let dh_e = self.ws.dh_exp.as_ref().unwrap().ptr;
+            let dgu_e = self.ws.dgu_exp.as_ref().unwrap().ptr;
+            let dx_e = self.ws.dx_exp.as_ref().unwrap().ptr;
+            let gu_e = self.acts[act_idx].gu_exp.as_ref().unwrap().ptr;
+            let y_e = self.acts[act_idx].y_exp.as_ref().unwrap().ptr;
+
+            unsafe {
+                let a = &self.acts[act_idx];
+                tm_moe_scatter_bwd_pad(
+                    self.ws.dx.ptr, y_e,
+                    a.sorted_toks.as_ref().unwrap().ptr, a.sorted_slot.as_ref().unwrap().ptr,
+                    a.sorted_gates.as_ref().unwrap().ptr, dy_e, self.ws.d_topk_gates.as_ref().unwrap().ptr,
+                    n_pad as i32, d,
+                );
+            }
+            let dn_elems = cfg.d * cfg.d_exp;
+            let up_elems = (2 * cfg.d_exp) * cfg.d;
+
+            if cfg.fp8_experts {
+                // 8-STREAM CONCURRENT GROUPED FP8 BACKWARD (dX + dW + Zero-G accum_q8 across 8 streams in 1 call!)
+                let dy_fp8 = self.ws.moe_fp8_dy.as_ref().unwrap().ptr;
+                let dy_s3 = self.ws.moe_s3_dy.as_ref().unwrap().ptr;
+                let dgu_fp8 = self.ws.moe_fp8_dgu.as_ref().unwrap().ptr;
+                let dgu_s3 = self.ws.moe_s3_dgu.as_ref().unwrap().ptr;
+                let h_fp8 = self.acts[act_idx].h_fp8.as_ref().unwrap().ptr;
+                let h_s3 = self.acts[act_idx].h_s3.as_ref().unwrap().ptr;
+                let z_fp8 = self.acts[act_idx].z_in_fp8.as_ref().unwrap().ptr;
+                let z_s3 = self.acts[act_idx].z_in_s3.as_ref().unwrap().ptr;
+                let pad_offs_ptr = self.acts[act_idx].meta_host[cfg.n_experts..].as_ptr();
+                let seed_dn = self.next_seed();
+                let seed_up = self.next_seed();
+                unsafe {
+                    tm_quant_bf16_to_fp8(dy_e, dy_fp8, dy_s3, (n_pad * cfg.d) as i64);
+                    let ep_dn = self.layers[li].exp_down.as_ref().unwrap();
+                    if let ExpertWeights::Fp8 { w, scales } = &ep_dn.weights {
+                        let rc = tm_moe_fp8_bwd_group(
+                            cfg.n_experts as i32, pad_offs_ptr, d, d_exp,
+                            dy_fp8, dy_s3.add(1), h_fp8, h_s3.add(1), w.ptr, scales.ptr,
+                            dh_e, ep_dn.m_q.ptr, ep_dn.m_s.ptr,
+                            cfg.muon_beta, is_first as i32, cfg.momentum_sr as i32, seed_dn,
+                        );
+                        assert_eq!(rc, 0, "tm_moe_fp8_bwd_group down failed (rc={rc})");
+                    }
+                    tm_swiglu_bwd(dh_e, gu_e, dgu_e, n_pad as i32, d_exp);
+                    tm_quant_bf16_to_fp8(dgu_e, dgu_fp8, dgu_s3, (n_pad * 2 * cfg.d_exp) as i64);
+                    let ep_up = self.layers[li].exp_up.as_ref().unwrap();
+                    if let ExpertWeights::Fp8 { w, scales } = &ep_up.weights {
+                        let rc = tm_moe_fp8_bwd_group(
+                            cfg.n_experts as i32, pad_offs_ptr, 2 * d_exp, d,
+                            dgu_fp8, dgu_s3.add(1), z_fp8, z_s3.add(1), w.ptr, scales.ptr,
+                            dx_e, ep_up.m_q.ptr, ep_up.m_s.ptr,
+                            cfg.muon_beta, is_first as i32, cfg.momentum_sr as i32, seed_up,
+                        );
+                        assert_eq!(rc, 0, "tm_moe_fp8_bwd_group up failed (rc={rc})");
+                    }
+                }
+            } else {
+                let z_in_e = self.acts[act_idx].z_in_exp.as_ref().unwrap().ptr;
+                let h_e = self.acts[act_idx].h_exp.as_ref().unwrap().ptr;
+                let mut start_e = 0usize;
+                for e in 0..cfg.n_experts {
+                    let end_e = self.acts[act_idx].meta_host[cfg.n_experts + e] as usize;
+                    let c = (end_e - start_e) as i32;
+                    if c == 0 {
+                        if is_first {
+                            unsafe { tm_memset_zero(self.ws.dw_scratch.ptr as *mut c_void, dn_elems * 2); }
+                            let (mq, ms) = {
+                                let p = self.layers[li].exp_down.as_ref().unwrap();
+                                unsafe { (p.m_q.ptr.add(e * dn_elems), p.m_s.ptr.add((e * dn_elems) / 128)) }
+                            };
+                            self.accum_muon_grad(mq, ms, dn_elems, true);
+                        }
+                        continue;
+                    }
+                    if let ExpertWeights::Bf16(w) = &self.layers[li].exp_down.as_ref().unwrap().weights {
+                        unsafe {
+                            tm_gemm_bf16(0, 0, c, d_exp, d, 1.0, dy_e.add(start_e * cfg.d), d,
+                                w.ptr.add(e * dn_elems), d_exp, 0.0, dh_e.add(start_e * cfg.d_exp), d_exp);
+                            tm_gemm_bf16(1, 0, d, d_exp, c, 1.0, dy_e.add(start_e * cfg.d), d,
+                                h_e.add(start_e * cfg.d_exp), d_exp, 0.0, self.ws.dw_scratch.ptr, d_exp);
+                        }
+                    }
+                    let (mq, ms) = {
+                        let p = self.layers[li].exp_down.as_ref().unwrap();
+                        unsafe { (p.m_q.ptr.add(e * dn_elems), p.m_s.ptr.add((e * dn_elems) / 128)) }
+                    };
+                    self.accum_muon_grad(mq, ms, dn_elems, is_first);
+                    start_e = end_e;
+                }
+                unsafe { tm_swiglu_bwd(dh_e, gu_e, dgu_e, n_pad as i32, d_exp); }
+                let mut start_e = 0usize;
+                for e in 0..cfg.n_experts {
+                    let end_e = self.acts[act_idx].meta_host[cfg.n_experts + e] as usize;
+                    let c = (end_e - start_e) as i32;
+                    if c == 0 {
+                        if is_first {
+                            unsafe { tm_memset_zero(self.ws.dw_scratch.ptr as *mut c_void, up_elems * 2); }
+                            let (mq, ms) = {
+                                let p = self.layers[li].exp_up.as_ref().unwrap();
+                                unsafe { (p.m_q.ptr.add(e * up_elems), p.m_s.ptr.add((e * up_elems) / 128)) }
+                            };
+                            self.accum_muon_grad(mq, ms, up_elems, true);
+                        }
+                        continue;
+                    }
+                    if let ExpertWeights::Bf16(w) = &self.layers[li].exp_up.as_ref().unwrap().weights {
+                        unsafe {
+                            tm_gemm_bf16(0, 0, c, d, 2 * d_exp, 1.0, dgu_e.add(start_e * 2 * cfg.d_exp), 2 * d_exp,
+                                w.ptr.add(e * up_elems), d, 0.0, dx_e.add(start_e * cfg.d), d);
+                            tm_gemm_bf16(1, 0, 2 * d_exp, d, c, 1.0, dgu_e.add(start_e * 2 * cfg.d_exp), 2 * d_exp,
+                                z_in_e.add(start_e * cfg.d), d, 0.0, self.ws.dw_scratch.ptr, d);
+                        }
+                    }
+                    let (mq, ms) = {
+                        let p = self.layers[li].exp_up.as_ref().unwrap();
+                        unsafe { (p.m_q.ptr.add(e * up_elems), p.m_s.ptr.add((e * up_elems) / 128)) }
+                    };
+                    self.accum_muon_grad(mq, ms, up_elems, is_first);
+                    start_e = end_e;
+                }
+            }
+
+            // ZERO-ATOMIC token-parallel gather backward + router backward!
+            unsafe {
+                let a = &self.acts[act_idx];
+                let e_cnt = cfg.n_experts as i32;
+                let k_top = cfg.top_k as i32;
+                tm_moe_gather_bwd_tok(dx_e, a.tok_to_pos.as_ref().unwrap().ptr, self.ws.tmp1.ptr, n_tok, k_top, d);
+                let dlog = self.ws.d_router_logits.as_ref().unwrap().ptr;
+                tm_moe_router_bwd(
+                    a.topk_idx.as_ref().unwrap().ptr, a.raw_scores.as_ref().unwrap().ptr,
+                    a.topk_gates.as_ref().unwrap().ptr, self.ws.d_topk_gates.as_ref().unwrap().ptr,
+                    dlog, n_tok, e_cnt, k_top,
+                );
+                let r = self.layers[li].router.as_ref().unwrap();
+                tm_gemm_bf16_to_f32(1, 0, e_cnt, d, n_tok, 1.0, dlog, e_cnt, hn2, d, 1.0, r.g.ptr, d);
+                tm_gemm_bf16(0, 0, n_tok, d, e_cnt, 1.0, dlog, e_cnt, r.w.ptr, d, 1.0, self.ws.tmp1.ptr, d);
+            }
+        }
+
+        // RMSNorm2 backward: adds into ws.dx (so ws.dx now holds d(x_mid)!)
+        unsafe {
+            let a = &self.acts[act_idx];
+            let l = &self.layers[li];
+            tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_mid.ptr, l.n2.w.ptr, a.n2_inv.ptr, self.ws.dx.ptr, l.n2.g.ptr, n_tok, d, 1);
+        }
+
+        // Attention backward:
+        // d_attn_o = dx @ wo
+        let wo_ptr = self.layers[li].wo.w.ptr;
+        let attn_o = self.acts[act_idx].attn_o.ptr;
+        self.gemm(0, 0, n_tok, d, d, 1.0, self.ws.dx.ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+        // dWo = dx^T @ attn_o -> fold into Muon m_q!
+        self.gemm(1, 0, d, d, n_tok, 1.0, self.ws.dx.ptr, d, attn_o, d, 0.0, self.ws.dw_scratch.ptr, d);
+        let (mq, ms, n) = { let p = &self.layers[li].wo; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
+        self.accum_muon_grad(mq, ms, n, is_first);
+
+        unsafe {
+            let a = &self.acts[act_idx];
+            let l = &self.layers[li];
+            tm_flash_attn_bwd(
+                a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, self.ws.tmp1.ptr,
+                a.lse.ptr, self.ws.attn_d_tmp.ptr,
+                self.ws.dq.ptr, self.ws.dk.ptr, self.ws.dv.ptr,
+                cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
+            );
+            let v_lam_w = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
+            let v_lam_g = l.v_lam.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
+            tm_qkv_rope_qknorm_vresid_bwd(
+                self.ws.dq.ptr, self.ws.dk.ptr, self.ws.dv.ptr,
+                a.q.ptr, a.k.ptr, a.qkv.ptr, self.ws.v0.ptr, v_lam_w,
+                a.q_inv.ptr, a.k_inv.ptr,
+                self.ws.dqkv.ptr, self.ws.dv0_acc.ptr, v_lam_g,
+                cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
+                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32,
+            );
+        }
+        // d_hn1 = dqkv @ wqkv
+        let wqkv_ptr = self.layers[li].wqkv.w.ptr;
+        let hn1 = self.acts[act_idx].h_n1.ptr;
+        self.gemm(0, 0, n_tok, d, 3 * d, 1.0, self.ws.dqkv.ptr, 3 * d, wqkv_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+        // dWqkv = dqkv^T @ h_n1 -> fold into Muon m_q!
+        self.gemm(1, 0, 3 * d, d, n_tok, 1.0, self.ws.dqkv.ptr, 3 * d, hn1, d, 0.0, self.ws.dw_scratch.ptr, d);
+        let (mq, ms, n) = { let p = &self.layers[li].wqkv; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
+        self.accum_muon_grad(mq, ms, n, is_first);
+
+        // RMSNorm1 backward: adds into ws.dx (so ws.dx now holds d(x_in) for previous layer!)
+        unsafe {
+            let a = &self.acts[act_idx];
+            let l = &self.layers[li];
+            tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_in.ptr, l.n1.w.ptr, a.n1_inv.ptr, self.ws.dx.ptr, l.n1.g.ptr, n_tok, d, 1);
+        }
+    }
+
+    fn forward_and_backward_microbatch(&mut self, x_host: &[i32], y_host: &[i32], bi: usize, do_bwd: bool, read_loss: bool) -> f32 {
+        let cfg = self.cfg.clone();
+        let n_tok = cfg.mb * cfg.seq_len;
+        let d = cfg.d;
+        self.ws.ids_x.copy_from_host(x_host);
+        self.ws.ids_y.copy_from_host(y_host);
+
+        let prof = cfg.steps <= 5 && bi == 0;
+        let tp0 = Instant::now();
+        unsafe { tm_embed_fwd(self.ws.ids_x.ptr, self.embed.w.ptr, self.ws.x_cur.ptr, n_tok as i32, d as i32); }
+        for li in 0..cfg.l {
+            if cfg.grad_ckpt {
+                unsafe { tm_d2d(self.ckpt_x_in[li].ptr as *mut c_void, self.ws.x_cur.ptr as *const c_void, n_tok * d * 2); }
+                let x_in = self.ckpt_x_in[li].ptr;
+                let x_out = self.ws.x_cur.ptr;
+                self.forward_layer(li, 0, x_in, x_out, do_bwd);
+            } else {
+                let x_in = self.ws.x_cur.ptr;
+                let x_out = self.ws.x_cur.ptr;
+                self.forward_layer(li, li, x_in, x_out, do_bwd);
+            }
+        }
+        unsafe {
+            tm_rmsnorm_fwd(self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.h_final.ptr, self.ws.norm_f_inv.ptr, n_tok as i32, d as i32);
+            if prof { tm_sync(); }
+        }
+        let dt_fwd = tp0.elapsed().as_secs_f64() * 1e3;
+        let tp1 = Instant::now();
+
+        // Single-pass Chunked Linear-CE!
+        if bi == 0 || !do_bwd { self.ws.loss_sum.zero(); }
+        let inv_scale = 1.0f32 / ((n_tok * cfg.grad_accum) as f32);
+        let lm_w = self.lm_head.as_ref().map(|p| p.w.ptr).unwrap_or(self.embed.w.ptr);
+        let lm_g = self.lm_head.as_ref().map(|p| p.g.ptr).unwrap_or(self.embed.g.ptr);
+        let mut s = 0usize;
+        while s < n_tok {
+            let c = (n_tok - s).min(self.ws.ce_chunk);
+            self.gemm(
+                0, 1, c as i32, cfg.vocab as i32, d as i32, 1.0,
+                unsafe { self.ws.h_final.ptr.add(s * d) }, d as i32,
+                lm_w, d as i32, 0.0, self.ws.ce_logits.ptr, cfg.vocab as i32,
+            );
+            unsafe {
+                tm_ce_chunk_inplace(
+                    self.ws.ce_logits.ptr, self.lm_bias.w.ptr, self.ws.ids_y.ptr.add(s),
+                    if do_bwd { self.lm_bias.g.ptr } else { std::ptr::null_mut() },
+                    self.ws.loss_sum.ptr, c as i32, cfg.vocab as i32, inv_scale, do_bwd as i32,
+                );
+            }
+            if do_bwd {
+                // d_h_final[s..s+c] = dlogits @ lm_w
+                self.gemm(
+                    0, 0, c as i32, d as i32, cfg.vocab as i32, 1.0,
+                    self.ws.ce_logits.ptr, cfg.vocab as i32, lm_w, d as i32,
+                    0.0, unsafe { self.ws.tmp1.ptr.add(s * d) }, d as i32,
+                );
+                // d_lm_w += dlogits^T @ h_final[s..s+c]  (accumulate into f32 lm_g)
+                unsafe {
+                    tm_gemm_bf16_to_f32(
+                        1, 0, cfg.vocab as i32, d as i32, c as i32, 1.0,
+                        self.ws.ce_logits.ptr, cfg.vocab as i32,
+                        self.ws.h_final.ptr.add(s * d), d as i32,
+                        1.0, lm_g, d as i32,
+                    );
+                }
+            }
+            s += c;
+        }
+
+        if prof { unsafe { tm_sync(); } }
+        let dt_ce = tp1.elapsed().as_secs_f64() * 1e3;
+        let tp2 = Instant::now();
+        if do_bwd {
+            self.ws.dv0_acc.zero();
+            unsafe {
+                tm_rmsnorm_bwd(
+                    self.ws.tmp1.ptr, self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.norm_f_inv.ptr,
+                    self.ws.dx.ptr, self.norm_f.g.ptr, n_tok as i32, d as i32, 0,
+                );
+            }
+            let is_first = bi == 0;
+            for li in (0..cfg.l).rev() {
+                self.backward_layer(li, is_first);
+            }
+            unsafe {
+                tm_embed_bwd(self.ws.ids_x.ptr, self.ws.dx.ptr, self.embed.g.ptr, n_tok as i32, d as i32);
+                if prof { tm_sync(); }
+            }
+        }
+        if prof {
+            let dt_bwd = tp2.elapsed().as_secs_f64() * 1e3;
+            println!("    [microbatch 0 profile] fwd={dt_fwd:.1}ms | ce={dt_ce:.1}ms | bwd={dt_bwd:.1}ms");
+        }
+
+        if !read_loss { return 0.0; }
+        let mut lsum = [0.0f32];
+        self.ws.loss_sum.copy_to_host(&mut lsum);
+        let denom = if do_bwd { (n_tok * cfg.grad_accum) as f32 } else { n_tok as f32 };
+        lsum[0] / denom
+    }
+
+    fn step_muon_batch(&mut self, items: &[(*mut Bf16, *const i8, *const Bf16)], rows: usize, cols: usize, chunks: usize, lr: f32) {
+        if items.is_empty() { return; }
+        let n = rows * cols;
+        let m = rows / chunks;
+        let rms = 0.2f32 * (m.max(cols) as f32).sqrt();
+        let mm = m.min(cols) * m.min(cols);
+        let by_u = (self.ws.ns_max_elems / n).max(1);
+        let by_a = (self.ws.ns_a.len / (chunks * mm).max(1)).max(1);
+        let per_batch = by_u.min(by_a).min(items.len()).max(1);
+
+        let mut start = 0usize;
+        while start < items.len() {
+            let end = (start + per_batch).min(items.len());
+            let nb = end - start;
+            unsafe {
+                for (bi, &(_, mq, ms)) in items[start..end].iter().enumerate() {
+                    tm_muon_dequant_q8(mq, ms, self.ws.ns_u.ptr.add(bi * n), n as i64);
+                }
+                let rc = tm_muon_ns5_bf16(
+                    self.ws.ns_u.ptr, self.ws.ns_x.ptr, self.ws.ns_a.ptr, self.ws.ns_a2.ptr,
+                    (nb * chunks) as i32, m as i32, cols as i32, 5,
+                );
+                assert_eq!(rc, 0, "Batched NS5 failed (rc={rc})");
+                for (bi, &(w, _, _)) in items[start..end].iter().enumerate() {
+                    let seed = self.next_seed();
+                    tm_sr_apply_bf16(w, self.ws.ns_u.ptr.add(bi * n), n as i64, lr, self.cfg.muon_wd, rms, seed);
+                }
+            }
+            start = end;
+        }
+    }
+
+    fn step_muon_experts(&mut self, li: usize, is_up: bool, lr: f32) {
+        let (n_exp, r_pe, c_pe, ch_pe) = {
+            let ep = if is_up { self.layers[li].exp_up.as_ref().unwrap() } else { self.layers[li].exp_down.as_ref().unwrap() };
+            (ep.n_experts, ep.rows_per_exp, ep.cols_per_exp, ep.chunks_per_exp)
+        };
+        let e_elems = r_pe * c_pe;
+        let m = r_pe / ch_pe;
+        let rms = 0.2f32 * (m.max(c_pe) as f32).sqrt();
+        // Bound experts per slice so both ns_u and ns_a stay inside scratch!
+        let mm = m.min(c_pe) * m.min(c_pe);
+        let by_u = (self.ws.ns_max_elems / e_elems).max(1);
+        let by_a = (self.ws.ns_a.len / (ch_pe * mm).max(1)).max(1);
+        let per_slice = by_u.min(by_a).min(n_exp).max(1);
+
+        let mut e0 = 0usize;
+        while e0 < n_exp {
+            let ne = (n_exp - e0).min(per_slice);
+            let sn = ne * e_elems;
+            let s_off = e0 * e_elems;
+            let seed = self.next_seed();
+            let ep = if is_up { self.layers[li].exp_up.as_ref().unwrap() } else { self.layers[li].exp_down.as_ref().unwrap() };
+            unsafe {
+                tm_muon_dequant_q8(ep.m_q.ptr.add(s_off), ep.m_s.ptr.add(s_off / 128), self.ws.ns_u.ptr, sn as i64);
+                let rc = tm_muon_ns5_bf16(
+                    self.ws.ns_u.ptr, self.ws.ns_x.ptr, self.ws.ns_a.ptr, self.ws.ns_a2.ptr,
+                    (ne * ch_pe) as i32, m as i32, c_pe as i32, 5,
+                );
+                assert_eq!(rc, 0, "Expert NS5 failed (rc={rc})");
+                match &ep.weights {
+                    ExpertWeights::Bf16(wb) => {
+                        tm_sr_apply_bf16(wb.ptr.add(s_off), self.ws.ns_u.ptr, sn as i64, lr, self.cfg.muon_wd, rms, seed);
+                    }
+                    ExpertWeights::Fp8 { w, scales } => {
+                        tm_sr_apply_fp8_experts(
+                            w.ptr.add(s_off), scales.ptr.add(e0), self.ws.ns_u.ptr, self.ws.tmp_amax.ptr,
+                            ne as i32, e_elems as i64, lr, self.cfg.muon_wd, rms, seed,
+                        );
+                    }
+                }
+            }
+            e0 += ne;
+        }
+    }
+
+    fn optimizer_step(&mut self, lr: f32, muon_lr: f32) -> f32 {
+        // 1. Batched Muon updates across all L layers (4 batched NS5 calls instead of 48 serial!)
+        let qkv_items: Vec<_> = self.layers.iter().map(|l| (l.wqkv.w.ptr, l.wqkv.m_q.ptr as *const i8, l.wqkv.m_s.ptr as *const Bf16)).collect();
+        let wo_items: Vec<_>  = self.layers.iter().map(|l| (l.wo.w.ptr, l.wo.m_q.ptr as *const i8, l.wo.m_s.ptr as *const Bf16)).collect();
+        self.step_muon_batch(&qkv_items, 3 * self.cfg.d, self.cfg.d, 3, muon_lr);
+        self.step_muon_batch(&wo_items, self.cfg.d, self.cfg.d, 1, muon_lr);
+        if self.cfg.n_experts == 0 {
+            let w13_items: Vec<_> = self.layers.iter().map(|l| { let p = l.w13.as_ref().unwrap(); (p.w.ptr, p.m_q.ptr as *const i8, p.m_s.ptr as *const Bf16) }).collect();
+            let w2_items: Vec<_>  = self.layers.iter().map(|l| { let p = l.w2.as_ref().unwrap();  (p.w.ptr, p.m_q.ptr as *const i8, p.m_s.ptr as *const Bf16) }).collect();
+            self.step_muon_batch(&w13_items, 2 * self.cfg.d_ff, self.cfg.d, 2, muon_lr);
+            self.step_muon_batch(&w2_items, self.cfg.d, self.cfg.d_ff, 1, muon_lr);
+        } else {
+            let sh13_items: Vec<_> = self.layers.iter().map(|l| { let p = l.sh_w13.as_ref().unwrap(); (p.w.ptr, p.m_q.ptr as *const i8, p.m_s.ptr as *const Bf16) }).collect();
+            let sh2_items: Vec<_>  = self.layers.iter().map(|l| { let p = l.sh_w2.as_ref().unwrap();  (p.w.ptr, p.m_q.ptr as *const i8, p.m_s.ptr as *const Bf16) }).collect();
+            self.step_muon_batch(&sh13_items, 2 * self.cfg.d_shared, self.cfg.d, 2, muon_lr);
+            self.step_muon_batch(&sh2_items, self.cfg.d, self.cfg.d_shared, 1, muon_lr);
+            for li in 0..self.cfg.l {
+                self.step_muon_experts(li, true, muon_lr);
+                self.step_muon_experts(li, false, muon_lr);
+            }
+        }
+
+        // 2. Adam-group global grad clip (1.0) + Compact-NAG SR updates
+        self.ws.grad_norm_sq.zero();
+        let acc = self.ws.grad_norm_sq.ptr;
+        unsafe {
+            tm_sum_sq_f32(self.embed.g.ptr, self.embed.g.len as i64, acc);
+            if let Some(h) = &self.lm_head { tm_sum_sq_f32(h.g.ptr, h.g.len as i64, acc); }
+            tm_sum_sq_f32(self.lm_bias.g.ptr, self.lm_bias.g.len as i64, acc);
+            tm_sum_sq_f32(self.norm_f.g.ptr, self.norm_f.g.len as i64, acc);
+            for l in &self.layers {
+                tm_sum_sq_f32(l.n1.g.ptr, l.n1.g.len as i64, acc);
+                tm_sum_sq_f32(l.n2.g.ptr, l.n2.g.len as i64, acc);
+                if let Some(v) = &l.v_lam { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
+                if let Some(r) = &l.router { tm_sum_sq_f32(r.g.ptr, r.g.len as i64, acc); }
+            }
+        }
+        let mut gsq = [0.0f32];
+        self.ws.grad_norm_sq.copy_to_host(&mut gsq);
+        let gnorm = gsq[0].sqrt();
+        let gscale = if gnorm > 1.0 { 1.0 / (gnorm + 1e-6) } else { 1.0 };
+
+        self.adam_step += 1;
+        let t = self.adam_step as i32;
+        let inv_m = 1.0 / (1.0 - 0.9f32.powi(t + 1));
+        let inv_v = 1.0 / (1.0 - 0.95f32.powi(t));
+
+        let apply_adam = |p: &AdamParam, seed: u32| unsafe {
+            tm_compact_adam_f32_grad(
+                p.w.ptr, p.g.ptr, p.m.ptr, p.v.ptr, p.w.len as i64,
+                lr, p.wd, inv_m, inv_v, 1, seed, gscale,
+            );
+        };
+        let s0 = self.next_seed(); apply_adam(&self.embed, s0);
+        if self.lm_head.is_some() { let s = self.next_seed(); apply_adam(self.lm_head.as_ref().unwrap(), s); }
+        let s1 = self.next_seed(); apply_adam(&self.lm_bias, s1);
+        let s2 = self.next_seed(); apply_adam(&self.norm_f, s2);
+        for li in 0..self.cfg.l {
+            let sa = self.next_seed(); apply_adam(&self.layers[li].n1, sa);
+            let sb = self.next_seed(); apply_adam(&self.layers[li].n2, sb);
+            if self.layers[li].v_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].v_lam.as_ref().unwrap(), sc); }
+            if self.layers[li].router.is_some() { let sd = self.next_seed(); apply_adam(self.layers[li].router.as_ref().unwrap(), sd); }
+        }
+
+        // 3. DeepSeek-V3 aux-loss-free MoE router bias balancing
+        let mut max_imb = 1.0f32;
+        if self.cfg.n_experts > 0 {
+            let e_cnt = self.cfg.n_experts;
+            let mut cnts = vec![0.0f32; e_cnt];
+            let mut bias = vec![0.0f32; e_cnt];
+            for l in &self.layers {
+                let sc = l.step_counts.as_ref().unwrap();
+                let eb = l.expert_bias.as_ref().unwrap();
+                sc.copy_to_host(&mut cnts);
+                eb.copy_to_host(&mut bias);
+                let mean = (cnts.iter().sum::<f32>() / e_cnt as f32).max(1.0);
+                let mx = cnts.iter().cloned().fold(0.0f32, f32::max);
+                max_imb = max_imb.max(mx / mean);
+                let mut bsum = 0.0f32;
+                for i in 0..e_cnt {
+                    let diff = mean - cnts[i];
+                    if diff > 0.0 { bias[i] += self.cfg.bias_gamma; }
+                    else if diff < 0.0 { bias[i] -= self.cfg.bias_gamma; }
+                    bsum += bias[i];
+                }
+                let bmean = bsum / e_cnt as f32;
+                for b in &mut bias { *b -= bmean; }
+                eb.copy_from_host(&bias);
+                sc.zero();
+            }
+        }
+        max_imb
+    }
+}
+
+// ============================================================================
+// Built-in CUDA Self-Tests (--self-test)
+// ============================================================================
+fn run_self_tests() {
+    println!("=== Tsuki-Muon Rust/CUDA Self-Tests ===");
+    unsafe { assert_eq!(tm_init(64), 0); }
+
+    // 1. BF16 SR sub-ULP unbiasedness (1.0 - 40 * 1e-4 = 0.996)
+    {
+        let n = 65536usize;
+        let p = GpuBuf::<Bf16>::alloc(n);
+        let u = GpuBuf::<Bf16>::alloc(n);
+        p.copy_from_host(&vec![Bf16::from_f32(1.0); n]);
+        u.copy_from_host(&vec![Bf16::from_f32(1.0); n]);
+        for s in 0..40u32 {
+            unsafe { tm_sr_apply_bf16(p.ptr, u.ptr, n as i64, 1e-4, 0.0, 1.0, 12345u32.wrapping_add(s * 0x9E3779B9)); }
+        }
+        let mut h = vec![Bf16(0); n];
+        p.copy_to_host(&mut h);
+        let mean: f64 = h.iter().map(|v| v.to_f32() as f64).sum::<f64>() / n as f64;
+        assert!((mean - 0.996).abs() < 5e-4, "BF16 SR failed: mean={mean}");
+        println!("  [PASS] BF16 Philox SR sub-ULP unbiasedness (mean={mean:.6}, expected=0.996000)");
+    }
+
+    // 2. Native FP8 E4M3 Philox SR sub-ULP unbiasedness!
+    // At w=1.0 (amax=1.0 -> scale=1/448 -> y=448, ULP at 448 is 32 -> 32/448 = 0.0714!),
+    // a tiny step lr=2e-3 (35x smaller than 1 FP8 ULP!) x 20 steps -> exact mean 0.960!
+    {
+        let n_exp = 2usize;
+        let e_elems = 32768usize;
+        let src = GpuBuf::<Bf16>::alloc(n_exp * e_elems);
+        src.copy_from_host(&vec![Bf16::from_f32(1.0); n_exp * e_elems]);
+        let w_fp8 = GpuBuf::<u8>::alloc(n_exp * e_elems);
+        let w_s = GpuBuf::<f32>::alloc(n_exp);
+        let tmp_a = GpuBuf::<f32>::alloc(n_exp);
+        unsafe { tm_init_fp8_experts_from_bf16(src.ptr, w_fp8.ptr, w_s.ptr, tmp_a.ptr, n_exp as i32, e_elems as i64); }
+        let u = GpuBuf::<Bf16>::alloc(n_exp * e_elems);
+        u.copy_from_host(&vec![Bf16::from_f32(1.0); n_exp * e_elems]);
+        for s in 0..20u32 {
+            unsafe {
+                tm_sr_apply_fp8_experts(
+                    w_fp8.ptr, w_s.ptr, u.ptr, tmp_a.ptr,
+                    n_exp as i32, e_elems as i64, 2e-3, 0.0, 1.0, 777u32.wrapping_add(s * 0x9E3779B9),
+                );
+            }
+        }
+        // Check via FP8 GEMM with ones vector [16, e_elems] -> sum / e_elems == 0.960!
+        // Easier: use 1xN dequant check via fallback_w!
+        let mut s_host = vec![0.0f32; n_exp];
+        w_s.copy_to_host(&mut s_host);
+        let mut raw = vec![0u8; n_exp * e_elems];
+        w_fp8.copy_to_host(&mut raw);
+        let fp8_to_f32 = |b: u8| -> f32 {
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((b >> 3) & 0x0F) as i32;
+            let mant = (b & 0x07) as f32;
+            if exp == 0 { sign * (mant / 8.0) * 2.0f32.powi(-6) }
+            else { sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7) }
+        };
+        let mean: f64 = raw[..e_elems].iter().map(|&b| (fp8_to_f32(b) * s_host[0]) as f64).sum::<f64>() / e_elems as f64;
+        assert!((mean - 0.960).abs() < 3e-3, "FP8 SR failed: mean={mean} (expected 0.960)");
+        println!("  [PASS] Native FP8 E4M3 Philox SR sub-ULP unbiasedness (mean={mean:.5}, expected=0.96000, step=1/35 ULP!)");
+    }
+
+    // 3. Native FP8 Expert GEMM (aligned m=64 & unaligned m=37, forward w_trans=1 & backward w_trans=0)
+    {
+        let mut rng = Rng::new(42);
+        let n = 128usize;
+        let k = 256usize;
+        let w_bf16 = GpuBuf::<Bf16>::alloc(n * k);
+        rng.fill_bf16_normal(&w_bf16, 0.2);
+        let w_fp8 = GpuBuf::<u8>::alloc(n * k);
+        let w_s = GpuBuf::<f32>::alloc(1);
+        let tmp_a = GpuBuf::<f32>::alloc(1);
+        unsafe { tm_init_fp8_experts_from_bf16(w_bf16.ptr, w_fp8.ptr, w_s.ptr, tmp_a.ptr, 1, (n * k) as i64); }
+
+        for &(m, w_trans) in &[(64usize, 1i32), (37usize, 1i32), (64usize, 0i32), (37usize, 0i32)] {
+            let (out_n, in_k) = if w_trans == 1 { (n, k) } else { (k, n) };
+            let a = GpuBuf::<Bf16>::alloc(m * in_k);
+            rng.fill_bf16_normal(&a, 0.5);
+            let c_ref = GpuBuf::<Bf16>::alloc(m * out_n);
+            let c_fp8 = GpuBuf::<Bf16>::alloc(m * out_n);
+            let c_pad = GpuBuf::<Bf16>::alloc((m + 16) * out_n);
+            let fb_w = GpuBuf::<Bf16>::alloc(n * k);
+            unsafe {
+                let ldb = if w_trans == 1 { k as i32 } else { out_n as i32 };
+                assert_eq!(tm_gemm_bf16(0, w_trans, m as i32, out_n as i32, in_k as i32, 1.0, a.ptr, in_k as i32, w_bf16.ptr, ldb, 0.0, c_ref.ptr, out_n as i32), 0);
+                assert_eq!(tm_gemm_bf16_x_fp8w_pad(w_trans, m as i32, out_n as i32, in_k as i32, 1.0, a.ptr, w_fp8.ptr, w_s.ptr, c_fp8.ptr, c_pad.ptr, fb_w.ptr), 0);
+            }
+            let mut hr = vec![Bf16(0); m * out_n];
+            let mut hf = vec![Bf16(0); m * out_n];
+            c_ref.copy_to_host(&mut hr);
+            c_fp8.copy_to_host(&mut hf);
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for i in 0..hr.len() {
+                let d = (hf[i].to_f32() - hr[i].to_f32()) as f64;
+                num += d * d;
+                den += (hr[i].to_f32() as f64).powi(2);
+            }
+            let rel = (num / den.max(1e-12)).sqrt();
+            assert!(rel < 0.04, "FP8 expert GEMM mismatch (m={m}, wt={w_trans}): rel={rel}");
+            println!("  [PASS] Native FP8 Expert GEMM (m={m:2}, w_trans={w_trans}): rel_err={rel:.4}");
+        }
+    }
+
+    // 4. Batched NS5 orthogonality check
+    {
+        let mut rng = Rng::new(9);
+        let b = 3usize;
+        let r = 128usize;
+        let c = 64usize;
+        let u = GpuBuf::<Bf16>::alloc(b * r * c);
+        rng.fill_bf16_normal(&u, 1.0);
+        let x = GpuBuf::<Bf16>::alloc(b * r * c);
+        let a = GpuBuf::<Bf16>::alloc(b * c * c);
+        let a2 = GpuBuf::<Bf16>::alloc(b * c * c);
+        unsafe { assert_eq!(tm_muon_ns5_bf16(u.ptr, x.ptr, a.ptr, a2.ptr, b as i32, r as i32, c as i32, 5), 0); }
+        let mut h = vec![Bf16(0); b * r * c];
+        u.copy_to_host(&mut h);
+        // Check O^T O diagonal ~ 1.0 and off-diag ~ 0.0 for batch 0
+        let mut diag_err = 0.0f64;
+        let mut off_err = 0.0f64;
+        for i in 0..c {
+            for j in 0..c {
+                let mut dot = 0.0f64;
+                for row in 0..r {
+                    dot += (h[row * c + i].to_f32() as f64) * (h[row * c + j].to_f32() as f64);
+                }
+                if i == j { diag_err += (dot - 1.0).abs(); } else { off_err += dot.abs(); }
+            }
+        }
+        diag_err /= c as f64;
+        off_err /= (c * (c - 1)) as f64;
+        assert!(diag_err < 0.25 && off_err < 0.05, "NS5 orthogonality failed: diag={diag_err} off={off_err}");
+        println!("  [PASS] Batched cuBLAS NS5 orthogonality (diag_err={diag_err:.4}, off_err={off_err:.4})");
+    }
+
+    // 5. FlashAttention exact backward finite-difference check
+    {
+        let mut rng = Rng::new(123);
+        let (b, h, t, hd) = (1usize, 2usize, 16usize, 64usize);
+        let tot = b * h * t * hd;
+        let mut qh = (0..tot).map(|_| rng.normal(0.5)).collect::<Vec<f32>>();
+        let kh = (0..tot).map(|_| rng.normal(0.5)).collect::<Vec<f32>>();
+        let vh = (0..tot).map(|_| rng.normal(0.5)).collect::<Vec<f32>>();
+        let doh = (0..tot).map(|_| rng.normal(0.5)).collect::<Vec<f32>>();
+        let qg = GpuBuf::<Bf16>::alloc(tot);
+        let kg = GpuBuf::<Bf16>::alloc(tot);
+        let vg = GpuBuf::<Bf16>::alloc(tot);
+        let og = GpuBuf::<Bf16>::alloc(tot);
+        let dog = GpuBuf::<Bf16>::alloc(tot);
+        let lse = GpuBuf::<f32>::alloc(b * h * t);
+        let dtmp = GpuBuf::<f32>::alloc(b * h * t);
+        let dqg = GpuBuf::<Bf16>::alloc(tot);
+        let dkg = GpuBuf::<Bf16>::alloc(tot);
+        let dvg = GpuBuf::<Bf16>::alloc(tot);
+        let to_bf = |v: &[f32]| v.iter().map(|&x| Bf16::from_f32(x)).collect::<Vec<_>>();
+        qg.copy_from_host(&to_bf(&qh));
+        kg.copy_from_host(&to_bf(&kh));
+        vg.copy_from_host(&to_bf(&vh));
+        dog.copy_from_host(&to_bf(&doh));
+        unsafe {
+            tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32);
+            tm_flash_attn_bwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, dog.ptr, lse.ptr, dtmp.ptr, dqg.ptr, dkg.ptr, dvg.ptr, b as i32, h as i32, t as i32, hd as i32);
+        }
+        let mut dq_h = vec![Bf16(0); tot];
+        dqg.copy_to_host(&mut dq_h);
+        // Finite-diff on 4 elements of Q (eps=0.1 avoids BF16 finite-diff quantization floor)
+        let eps = 0.1f32;
+        let eval_loss = |qv: &[f32]| -> f64 {
+            qg.copy_from_host(&to_bf(qv));
+            unsafe { tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32); }
+            let mut oh = vec![Bf16(0); tot];
+            og.copy_to_host(&mut oh);
+            oh.iter().zip(doh.iter()).map(|(o, &d)| (o.to_f32() as f64) * (d as f64)).sum()
+        };
+        let mut max_err = 0.0f64;
+        for &idx in &[10usize, 100, 500, 1200] {
+            let orig = qh[idx];
+            qh[idx] = orig + eps; let lp = eval_loss(&qh);
+            qh[idx] = orig - eps; let lm = eval_loss(&qh);
+            qh[idx] = orig;
+            let fd = (lp - lm) / (2.0 * eps as f64);
+            let an = dq_h[idx].to_f32() as f64;
+            max_err = max_err.max((fd - an).abs());
+        }
+        assert!(max_err < 0.03, "FlashAttn bwd grad check failed: max_err={max_err}");
+        println!("  [PASS] Tensor-Core FlashAttention exact backward finite-diff check (max_err={max_err:.5})");
+    }
+
+    println!("ALL 5 CUDA SELF-TESTS PASSED!");
+}
+
+// ============================================================================
+// Binary Token Shard Reader (exact coprime bijection matching exp_gpt2_adamw_1b.py!)
+// ============================================================================
+struct TokenShard {
+    tokens: Vec<u16>,
+    n_tokens: usize,
+}
+impl TokenShard {
+    fn open(path: &str) -> Self {
+        let mut f = File::open(path).unwrap_or_else(|e| panic!("Failed to open {path}: {e}"));
+        let len = f.metadata().unwrap().len() as usize;
+        let n_tokens = len / 2;
+        let mut tokens = vec![0u16; n_tokens];
+        let raw = unsafe { std::slice::from_raw_parts_mut(tokens.as_mut_ptr() as *mut u8, n_tokens * 2) };
+        f.read_exact(raw).unwrap();
+        Self { tokens, n_tokens }
+    }
+    fn read_batch(&mut self, starts: &[usize], seq_len: usize, xs: &mut [i32], ys: &mut [i32]) {
+        for (j, &s) in starts.iter().enumerate() {
+            let base = j * seq_len;
+            let slice = &self.tokens[s..s + seq_len + 1];
+            for t in 0..seq_len {
+                xs[base + t] = slice[t] as i32;
+                ys[base + t] = slice[t + 1] as i32;
+            }
+        }
+    }
+}
+
+fn gcd(mut a: usize, mut b: usize) -> usize {
+    while b != 0 { let t = a % b; a = b; b = t; }
+    a
+}
+
+fn eval_val_ppl(model: &mut Model, val: &mut TokenShard) -> f64 {
+    let mb = model.cfg.mb;
+    let t = model.cfg.seq_len;
+    let n_seq = (val.n_tokens - 1) / t;
+    let n_b = (384 / mb).min(n_seq / mb).max(1);
+    let mut xs = vec![0i32; mb * t];
+    let mut ys = vec![0i32; mb * t];
+    let mut sum = 0.0f64;
+    for bi in 0..n_b {
+        let starts: Vec<usize> = (0..mb).map(|j| (bi * mb + j) * t).collect();
+        val.read_batch(&starts, t, &mut xs, &mut ys);
+        sum += model.forward_and_backward_microbatch(&xs, &ys, 0, false, true) as f64;
+    }
+    (sum / n_b as f64).min(20.0).exp()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mut preset = "135m".to_string();
+    let mut train_path = String::new();
+    let mut val_path = String::new();
+    let mut log_path = String::new();
+    let mut self_test = false;
+    let mut synth = false;
+    let mut ov_fp8_gemm: Option<bool> = None;
+    let mut ov_fp8_experts: Option<bool> = None;
+    let mut ov_grad_ckpt: Option<bool> = None;
+    let mut ov_steps: Option<usize> = None;
+    let mut ov_mb: Option<usize> = None;
+    let mut ov_ga: Option<usize> = None;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--self-test" => self_test = true,
+            "--synth" => synth = true,
+            "--preset" => { i += 1; preset = args[i].clone(); }
+            "--train" => { i += 1; train_path = args[i].clone(); }
+            "--val" => { i += 1; val_path = args[i].clone(); }
+            "--log" => { i += 1; log_path = args[i].clone(); }
+            "--fp8-gemm" => ov_fp8_gemm = Some(true),
+            "--no-fp8-gemm" => ov_fp8_gemm = Some(false),
+            "--fp8-experts" => ov_fp8_experts = Some(true),
+            "--no-fp8-experts" => ov_fp8_experts = Some(false),
+            "--grad-ckpt" => ov_grad_ckpt = Some(true),
+            "--no-grad-ckpt" => ov_grad_ckpt = Some(false),
+            "--steps" => { i += 1; ov_steps = Some(args[i].parse().unwrap()); }
+            "--mb" => { i += 1; ov_mb = Some(args[i].parse().unwrap()); }
+            "--grad-accum" => { i += 1; ov_ga = Some(args[i].parse().unwrap()); }
+            other => panic!("Unknown arg: {other}"),
+        }
+        i += 1;
+    }
+
+    if self_test {
+        run_self_tests();
+        return;
+    }
+
+    let mut cfg = Config::from_preset(&preset);
+    if let Some(v) = ov_fp8_gemm { cfg.fp8_gemm = v; }
+    if let Some(v) = ov_fp8_experts { cfg.fp8_experts = v; }
+    if let Some(v) = ov_grad_ckpt { cfg.grad_ckpt = v; }
+    if let Some(v) = ov_steps { cfg.steps = v; }
+    if let Some(v) = ov_mb { cfg.mb = v; }
+    if let Some(v) = ov_ga { cfg.grad_accum = v; }
+
+    let fp8_mb = if cfg.fp8_gemm || cfg.fp8_experts { 64 } else { 8 };
+    unsafe { assert_eq!(tm_init(fp8_mb), 0); }
+
+    let mut model = Model::new(cfg.clone());
+    model.print_memory_summary();
+
+    let n_tok = cfg.mb * cfg.seq_len;
+    let toks_per_step = n_tok * cfg.grad_accum;
+
+    if synth {
+        // Synthetic speed + live VRAM proof (ideal for 10B-A1B MoE benchmark!)
+        let mut rng = Rng::new(777);
+        let xs: Vec<i32> = (0..n_tok).map(|_| (rng.next_u64() % cfg.vocab as u64) as i32).collect();
+        let ys: Vec<i32> = (0..n_tok).map(|_| (rng.next_u64() % cfg.vocab as u64) as i32).collect();
+        for step in 1..=cfg.steps {
+            unsafe { tm_sync(); }
+            let ts = Instant::now();
+            model.zero_adam_grads();
+            let mut loss_acc = 0.0f32;
+            for bi in 0..cfg.grad_accum {
+                let is_last = bi + 1 == cfg.grad_accum;
+                loss_acc = model.forward_and_backward_microbatch(&xs, &ys, bi, true, is_last);
+            }
+            unsafe { tm_sync(); }
+            let t_fb = ts.elapsed().as_secs_f64();
+            let to = Instant::now();
+            let imb = model.optimizer_step(cfg.lr, cfg.muon_lr);
+            unsafe { tm_sync(); }
+            let t_opt = to.elapsed().as_secs_f64();
+            let dt = t_fb + t_opt;
+            let mut free_b = 0usize;
+            let mut tot_b = 0usize;
+            unsafe { tm_mem_info(&mut free_b, &mut tot_b); }
+            let used_gib = (tot_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
+            println!(
+                "  [synth step {:2}/{}] loss={:.3} | fwd+bwd={:6.1}ms opt={:6.1}ms | {:7.1}K tok/s | imb={:.2} | GPUUsed={:.2} GiB",
+                step, cfg.steps, loss_acc, t_fb * 1e3, t_opt * 1e3,
+                (toks_per_step as f64 / dt) / 1e3, imb, used_gib
+            );
+        }
+        return;
+    }
+
+    let mut train = TokenShard::open(&train_path);
+    let mut val = TokenShard::open(&val_path);
+    let n_seq = (train.n_tokens - 1) / cfg.seq_len;
+    let mut stride = 999_983 % n_seq.max(1);
+    if stride == 0 { stride = 1; }
+    while n_seq > 1 && gcd(stride, n_seq) != 1 {
+        stride = (stride + 2) % n_seq;
+        if stride == 0 { stride = 1; }
+    }
+
+    let mut log_f = if !log_path.is_empty() {
+        if let Some(p) = Path::new(&log_path).parent() { let _ = std::fs::create_dir_all(p); }
+        Some(OpenOptions::new().create(true).write(true).truncate(true).open(&log_path).unwrap())
+    } else { None };
+
+    let t0 = Instant::now();
+    let p0 = eval_val_ppl(&mut model, &mut val);
+    println!("  step=    0 (  0.0M tok) | val_ppl={p0:8.2}");
+    if let Some(f) = &mut log_f {
+        let _ = writeln!(f, "{{\"step\": 0, \"tokens\": 0, \"elapsed_sec\": 0.0, \"tok_per_sec\": 0.0, \"val_ppl\": {p0:.3}}}");
+    }
+
+    let mut xs = vec![0i32; n_tok];
+    let mut ys = vec![0i32; n_tok];
+    let mut last_ppl = p0;
+    let mut steady_t0: Option<Instant> = None;
+    let mut steady_toks = 0usize;
+
+    for step in 1..=cfg.steps {
+        let lr = if step <= cfg.warmup {
+            cfg.lr * (step as f32 / cfg.warmup.max(1) as f32)
+        } else {
+            let prog = ((step - cfg.warmup) as f32 / (cfg.steps.saturating_sub(cfg.warmup).max(1)) as f32).min(1.0);
+            cfg.min_lr + 0.5 * (cfg.lr - cfg.min_lr) * (1.0 + (std::f32::consts::PI * prog).cos())
+        };
+        let muon_lr = cfg.muon_lr * (lr / cfg.lr.max(1e-12));
+
+        if step == 10 { steady_t0 = Some(Instant::now()); steady_toks = 0; }
+
+        model.zero_adam_grads();
+        let seq_base = (step - 1) * (cfg.grad_accum * cfg.mb);
+        let mut loss_acc = 0.0f32;
+        for bi in 0..cfg.grad_accum {
+            let starts: Vec<usize> = (0..cfg.mb)
+                .map(|j| (((seq_base + bi * cfg.mb + j) * stride + 12345) % n_seq) * cfg.seq_len)
+                .collect();
+            train.read_batch(&starts, cfg.seq_len, &mut xs, &mut ys);
+            let is_last = bi + 1 == cfg.grad_accum;
+            loss_acc = model.forward_and_backward_microbatch(&xs, &ys, bi, true, is_last);
+        }
+        let imb = model.optimizer_step(lr, muon_lr);
+        if step >= 10 { steady_toks += toks_per_step; }
+
+        let tok_n = step * toks_per_step;
+        let dt = t0.elapsed().as_secs_f64();
+        let tps = tok_n as f64 / dt.max(1e-3);
+        let do_eval = matches!(step, 25 | 50 | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 1000 | 1100 | 1200) || step == cfg.steps;
+        let do_print = step <= 5 || do_eval || step % 50 == 0;
+        if do_print {
+            println!(
+                "  [step {:5}/{} | {:6.1}M | {:6.1}s | {:6.1}K tok/s] lr={:.2e} loss={:.3}{}",
+                step, cfg.steps, tok_n as f64 / 1e6, dt, tps / 1e3, lr, loss_acc,
+                if cfg.n_experts > 0 { format!(" imb={imb:.2}") } else { String::new() }
+            );
+        }
+        if do_eval {
+            let vp = eval_val_ppl(&mut model, &mut val);
+            last_ppl = vp;
+            println!("  >>> VAL @ step {:5} ({:6.1}M tok, {:6.1}s): val_ppl={:7.2}", step, tok_n as f64 / 1e6, dt, vp);
+            if let Some(f) = &mut log_f {
+                let _ = writeln!(
+                    f,
+                    "{{\"step\": {step}, \"tokens\": {tok_n}, \"elapsed_sec\": {:.2}, \"tok_per_sec\": {:.1}, \"val_ppl\": {vp:.3}}}",
+                    dt, tps
+                );
+                let _ = f.flush();
+            }
+        }
+    }
+    let steady_tps = steady_t0.map(|s| steady_toks as f64 / s.elapsed().as_secs_f64()).unwrap_or(0.0);
+    println!(
+        "\nDONE [tsuki-muon {}] {:.1}s | steady={:.1}K tok/s | final_val_ppl={:.2}",
+        cfg.preset, t0.elapsed().as_secs_f64(), steady_tps / 1e3, last_ppl
+    );
+}

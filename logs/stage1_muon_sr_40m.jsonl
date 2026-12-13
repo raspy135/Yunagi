@@ -1,0 +1,16 @@
+{"step": 0, "tokens": 0, "elapsed_sec": 0.0, "tok_per_sec": 0.0, "val_loss": 10.565954327583313, "val_ppl": 38791.41846565581, "gpu_vram_mib": 904.6}
+{"step": 25, "tokens": 819200, "elapsed_sec": 9.51, "tok_per_sec": 86158.1, "val_loss": 8.80632, "val_ppl": 6676.306, "gpu_vram_mib": 4139.1}
+{"step": 50, "tokens": 1638400, "elapsed_sec": 14.89, "tok_per_sec": 110015.7, "val_loss": 7.47699, "val_ppl": 1766.922, "gpu_vram_mib": 4139.1}
+{"step": 100, "tokens": 3276800, "elapsed_sec": 25.19, "tok_per_sec": 130067.1, "val_loss": 6.59477, "val_ppl": 731.262, "gpu_vram_mib": 4139.1}
+{"step": 200, "tokens": 6553600, "elapsed_sec": 45.2, "tok_per_sec": 145003.2, "val_loss": 5.94937, "val_ppl": 383.512, "gpu_vram_mib": 4139.1}
+{"step": 300, "tokens": 9830400, "elapsed_sec": 64.59, "tok_per_sec": 152207.7, "val_loss": 5.55289, "val_ppl": 257.981, "gpu_vram_mib": 4139.1}
+{"step": 400, "tokens": 13107200, "elapsed_sec": 84.06, "tok_per_sec": 155925.2, "val_loss": 5.24521, "val_ppl": 189.656, "gpu_vram_mib": 4139.1}
+{"step": 500, "tokens": 16384000, "elapsed_sec": 103.62, "tok_per_sec": 158122.3, "val_loss": 5.05177, "val_ppl": 156.299, "gpu_vram_mib": 4139.1}
+{"step": 600, "tokens": 19660800, "elapsed_sec": 123.02, "tok_per_sec": 159823.8, "val_loss": 4.89754, "val_ppl": 133.96, "gpu_vram_mib": 4139.1}
+{"step": 700, "tokens": 22937600, "elapsed_sec": 142.65, "tok_per_sec": 160798.7, "val_loss": 4.7692, "val_ppl": 117.824, "gpu_vram_mib": 4139.1}
+{"step": 800, "tokens": 26214400, "elapsed_sec": 162.34, "tok_per_sec": 161482.6, "val_loss": 4.6482, "val_ppl": 104.397, "gpu_vram_mib": 4139.1}
+{"step": 900, "tokens": 29491200, "elapsed_sec": 182.36, "tok_per_sec": 161723.4, "val_loss": 4.55779, "val_ppl": 95.372, "gpu_vram_mib": 4139.1}
+{"step": 1000, "tokens": 32768000, "elapsed_sec": 202.45, "tok_per_sec": 161860.0, "val_loss": 4.47928, "val_ppl": 88.172, "gpu_vram_mib": 4139.1}
+{"step": 1100, "tokens": 36044800, "elapsed_sec": 221.89, "tok_per_sec": 162441.1, "val_loss": 4.4244, "val_ppl": 83.463, "gpu_vram_mib": 4139.1}
+{"step": 1200, "tokens": 39321600, "elapsed_sec": 241.54, "tok_per_sec": 162794.7, "val_loss": 4.38853, "val_ppl": 80.522, "gpu_vram_mib": 4139.1}
+{"step": 1221, "tokens": 40009728, "elapsed_sec": 246.08, "tok_per_sec": 162585.1, "val_loss": 4.3833, "val_ppl": 80.102, "gpu_vram_mib": 4139.1}
