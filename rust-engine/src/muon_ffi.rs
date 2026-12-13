@@ -49,6 +49,11 @@ extern "C" {
         alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
         beta: f32, c: *mut Bf16, ldc: i32,
     ) -> i32;
+    pub fn tm_gemm_fp8_e5m2_pair(
+        m: i32, n_out: i32, k_in: i32,
+        g: *const Bf16, w: *const Bf16, x: *const Bf16,
+        dx_out: *mut Bf16, dw_out: *mut Bf16, dw_first: i32,
+    ) -> i32;
     pub fn tm_gemm_bf16_x_fp8w(
         w_trans: i32, m: i32, n: i32, k: i32,
         alpha: f32, a_bf16: *const Bf16,
@@ -124,6 +129,7 @@ extern "C" {
     pub fn tm_qkv_rope_qknorm_vresid_fwd(
         qkv: *const Bf16, q: *mut Bf16, k: *mut Bf16, v: *mut Bf16,
         v0_buf: *mut Bf16, v_lam_ptr: *const Bf16,
+        h_n1: *const Bf16, v_gate_w: *const Bf16,
         q_inv_rms: *mut f32, k_inv_rms: *mut f32,
         b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
     );
@@ -131,10 +137,13 @@ extern "C" {
         dq: *const Bf16, dk: *const Bf16, dv: *const Bf16,
         q_norm: *const Bf16, k_norm: *const Bf16,
         qkv_in: *const Bf16, v0_buf: *const Bf16, v_lam_ptr: *const Bf16,
+        h_n1: *const Bf16, v_gate_w: *const Bf16,
         q_inv_rms: *const f32, k_inv_rms: *const f32,
         dqkv_out: *mut Bf16, dv0_acc: *mut f32, dv_lam_acc: *mut f32,
+        dv_gate_acc: *mut f32, dh_n1_gate_acc: *mut f32,
         b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
     );
+    pub fn tm_add_hn1_gate_grad(dst: *mut Bf16, src32: *mut f32, n_tok: i32, d: i32);
     pub fn tm_flash_attn_fwd(
         q: *const Bf16, k: *const Bf16, v: *const Bf16,
         o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, t: i32, hd: i32, scale_mult: f32,

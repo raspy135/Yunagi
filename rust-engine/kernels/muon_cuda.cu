@@ -75,7 +75,7 @@ extern "C" int tm_init(int fp8_scratch_mb) {
         cublasStatus_t st = cublasLtCreate(&s_cublaslt);
         if (st != CUBLAS_STATUS_SUCCESS) return (int)st;
         TM_CHECK_CUDA(cudaMalloc(&s_lt_ws, S_LT_WS_BYTES));
-        TM_CHECK_CUDA(cudaMalloc(&s_fp8_scales, 8 * sizeof(float)));
+        TM_CHECK_CUDA(cudaMalloc(&s_fp8_scales, 12 * sizeof(float)));
         TM_CHECK_CUDA(cudaEventCreateWithFlags(&s_exp_start, cudaEventDisableTiming));
         for (int i = 0; i < N_EXP_STREAMS; ++i) {
             TM_CHECK_CUDA(cudaStreamCreateWithFlags(&s_exp_streams[i], cudaStreamNonBlocking));
@@ -521,6 +521,100 @@ extern "C" int tm_gemm_fp8_e5m2_bf16(
     );
     if (st != CUBLAS_STATUS_SUCCESS) return tm_gemm_bf16(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     return 0;
+}
+
+__global__ void k_tm_zero3(float* s) {
+    if (threadIdx.x == 0) { s[0] = 0.0f; s[3] = 0.0f; s[6] = 0.0f; }
+}
+
+__global__ void k_tm_finalize3_e5m2(float* s) {
+    if (threadIdx.x == 0) {
+        float ag = fmaxf(s[0], 1e-12f), aw = fmaxf(s[3], 1e-6f), ax = fmaxf(s[6], 1e-6f);
+        s[1] = ag / 57344.0f; s[2] = 57344.0f / ag;
+        s[4] = aw / 448.0f;   s[5] = 448.0f / aw;
+        s[7] = ax / 448.0f;   s[8] = 448.0f / ax;
+    }
+}
+
+// Paired backward FP8 E5M2(G) x E4M3(W/X) GEMM:
+// Computes BOTH dX[m, k_in] = G[m, n_out] @ W[n_out, k_in] AND dW[n_out, k_in] = G^T[n_out, m] @ X[m, k_in]
+// sharing ONE amax(G) scan and ONE zero/finalize launch across the pair!
+// dw_first != 0 runs dW before dX (safe when X aliases dX, e.g. ReLU^2 recomputed z_ff in ws.dz_ff).
+extern "C" int tm_gemm_fp8_e5m2_pair(
+    int m, int n_out, int k_in,
+    const __nv_bfloat16* g, const __nv_bfloat16* w, const __nv_bfloat16* x,
+    __nv_bfloat16* dx_out, __nv_bfloat16* dw_out, int dw_first
+) {
+    int64_t nG = (int64_t)m * n_out;
+    int64_t nW = (int64_t)n_out * k_in;
+    int64_t nX = (int64_t)m * k_in;
+    if (!s_cublaslt || (m & 15) || (n_out & 15) || (k_in & 15) || m < 16 || n_out < 16 || k_in < 16
+        || (size_t)nG > s_fp8_cap || (size_t)nW > s_fp8_cap || (size_t)nX > s_fp8_cap) {
+        if (dw_first) {
+            int r1 = tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0f, g, n_out, x, k_in, 0.0f, dw_out, k_in);
+            int r2 = tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0f, g, n_out, w, k_in, 0.0f, dx_out, k_in);
+            return r1 ? r1 : r2;
+        } else {
+            int r1 = tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0f, g, n_out, w, k_in, 0.0f, dx_out, k_in);
+            int r2 = tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0f, g, n_out, x, k_in, 0.0f, dw_out, k_in);
+            return r1 ? r1 : r2;
+        }
+    }
+    k_tm_zero3<<<1, 1, 0, s_stream>>>(s_fp8_scales);
+    int gg = (int)std::min<int64_t>(256, std::max<int64_t>(1, ((nG >> 3) + 255) / 256));
+    int gw = (int)std::min<int64_t>(256, std::max<int64_t>(1, ((nW >> 3) + 255) / 256));
+    int gx = (int)std::min<int64_t>(256, std::max<int64_t>(1, ((nX >> 3) + 255) / 256));
+    k_tm_bf16_amax<<<gg, 256, 0, s_stream>>>(g, nG, &s_fp8_scales[0]);
+    k_tm_bf16_amax<<<gw, 256, 0, s_stream>>>(w, nW, &s_fp8_scales[3]);
+    k_tm_bf16_amax<<<gx, 256, 0, s_stream>>>(x, nX, &s_fp8_scales[6]);
+    k_tm_finalize3_e5m2<<<1, 1, 0, s_stream>>>(s_fp8_scales);
+
+    __nv_fp8_e5m2* a_e5 = reinterpret_cast<__nv_fp8_e5m2*>(s_fp8_a);
+    float alpha = 1.0f, beta = 0.0f;
+    const float* sg = &s_fp8_scales[1];
+    const float* sw = &s_fp8_scales[4];
+    const float* sx = &s_fp8_scales[7];
+
+    auto run_dx = [&]() -> int {
+        int qg = (int)std::max<int64_t>(1, ((nG >> 3) + 255) / 256);
+        k_tm_bf16_to_e5m2<<<qg, 256, 0, s_stream>>>(g, a_e5, &s_fp8_scales[2], nG);
+        dim3 blk(32, 8), grd((k_in + 31) / 32, (n_out + 31) / 32);
+        k_tm_bf16_to_fp8_trans32<<<grd, blk, 0, s_stream>>>(w, s_fp8_b, &s_fp8_scales[5], n_out, k_in);
+        TmFp8Plan* plan = tm_get_fp8_plan(m, k_in, n_out, k_in, false, a_e5, s_fp8_b, dx_out, true);
+        if (!plan->valid) return tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0f, g, n_out, w, k_in, 0.0f, dx_out, k_in);
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sw, sizeof(sw));
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sg, sizeof(sg));
+        cublasStatus_t st = cublasLtMatmul(
+            s_cublaslt, plan->desc, &alpha, s_fp8_b, plan->layA, a_e5, plan->layB,
+            &beta, dx_out, plan->layC, dx_out, plan->layC, &plan->algo, s_lt_ws, S_LT_WS_BYTES, s_stream
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0f, g, n_out, w, k_in, 0.0f, dx_out, k_in);
+        return 0;
+    };
+    auto run_dw = [&]() -> int {
+        dim3 blk(32, 8);
+        dim3 grdG((n_out + 31) / 32, (m + 31) / 32);
+        k_tm_bf16_to_e5m2_trans32<<<grdG, blk, 0, s_stream>>>(g, a_e5, &s_fp8_scales[2], m, n_out);
+        dim3 grdX((k_in + 31) / 32, (m + 31) / 32);
+        k_tm_bf16_to_fp8_trans32<<<grdX, blk, 0, s_stream>>>(x, s_fp8_b, &s_fp8_scales[8], m, k_in);
+        TmFp8Plan* plan = tm_get_fp8_plan(n_out, k_in, m, k_in, false, a_e5, s_fp8_b, dw_out, true);
+        if (!plan->valid) return tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0f, g, n_out, x, k_in, 0.0f, dw_out, k_in);
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sx, sizeof(sx));
+        cublasLtMatmulDescSetAttribute(plan->desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sg, sizeof(sg));
+        cublasStatus_t st = cublasLtMatmul(
+            s_cublaslt, plan->desc, &alpha, s_fp8_b, plan->layA, a_e5, plan->layB,
+            &beta, dw_out, plan->layC, dw_out, plan->layC, &plan->algo, s_lt_ws, S_LT_WS_BYTES, s_stream
+        );
+        if (st != CUBLAS_STATUS_SUCCESS) return tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0f, g, n_out, x, k_in, 0.0f, dw_out, k_in);
+        return 0;
+    };
+    if (dw_first) {
+        int r1 = run_dw(); if (r1) return r1;
+        return run_dx();
+    } else {
+        int r1 = run_dx(); if (r1) return r1;
+        return run_dw();
+    }
 }
 
 // Dynamic FP8 E4M3 GEMM from BF16 inputs (with automatic BF16 fallback if shape isn't 16-aligned!)
@@ -1847,12 +1941,14 @@ extern "C" void tm_rmsnorm_bwd(const __nv_bfloat16* dy, const __nv_bfloat16* x, 
     k_rmsnorm_bwd_dw<<<grd, 64, 0, s_stream>>>(dy, x, inv_rms, dw_acc, n, d);
 }
 
-// Fused QKV split + RoPE (even/odd pairs) + parameter-free QK-Norm + ResFormer Value Residual!
+// Fused QKV split + RoPE (even/odd pairs) + parameter-free QK-Norm + ResFormer Value Residual (scalar OR per-head input-gated!)
 // qkv: [B*T, 3*D] -> q, k, v: [B, H, T, HD]
+// When v_gate_w != nullptr (shape [H, 33]: 32 weights + 1 bias per head), lam[b,t,h] = sigmoid(dot(v_gate_w[h,0..32], h_n1[b,t,0..32]) + v_gate_w[h,32]).
 __global__ void k_qkv_rope_qknorm_vresid_fwd(
     const __nv_bfloat16* __restrict__ qkv,
     __nv_bfloat16* __restrict__ q_out, __nv_bfloat16* __restrict__ k_out, __nv_bfloat16* __restrict__ v_out,
     __nv_bfloat16* __restrict__ v0_buf, const __nv_bfloat16* __restrict__ v_lam_ptr,
+    const __nv_bfloat16* __restrict__ h_n1, const __nv_bfloat16* __restrict__ v_gate_w,
     float* __restrict__ q_inv_rms, float* __restrict__ k_inv_rms,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
@@ -1911,9 +2007,19 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
     }
 
     float lam = 0.0f;
-    if (use_vresid && !is_layer0 && v_lam_ptr) {
-        float lv = __bfloat162float(*v_lam_ptr);
-        lam = 1.0f / (1.0f + expf(-lv));
+    if (use_vresid && !is_layer0) {
+        if (v_gate_w && h_n1) {
+            float xv = __bfloat162float(h_n1[(int64_t)(b * T + t) * D + lane]);
+            float wv = __bfloat162float(v_gate_w[h * 33 + lane]);
+            float dot = xv * wv;
+            #pragma unroll
+            for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh);
+            dot += __bfloat162float(v_gate_w[h * 33 + 32]);
+            lam = 1.0f / (1.0f + expf(-dot));
+        } else if (v_lam_ptr) {
+            float lv = __bfloat162float(*v_lam_ptr);
+            lam = 1.0f / (1.0f + expf(-lv));
+        }
     }
 
     #pragma unroll
@@ -1947,6 +2053,7 @@ __global__ void k_qkv_rope_qknorm_vresid_fwd(
 extern "C" void tm_qkv_rope_qknorm_vresid_fwd(
     const __nv_bfloat16* qkv, __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* v,
     __nv_bfloat16* v0_buf, const __nv_bfloat16* v_lam_ptr,
+    const __nv_bfloat16* h_n1, const __nv_bfloat16* v_gate_w,
     float* q_inv_rms, float* k_inv_rms,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
@@ -1954,7 +2061,7 @@ extern "C" void tm_qkv_rope_qknorm_vresid_fwd(
     dim3 blk(32, 8);
     int grd = (total + 7) / 8;
     k_qkv_rope_qknorm_vresid_fwd<<<grd, blk, 0, s_stream>>>(
-        qkv, q, k, v, v0_buf, v_lam_ptr, q_inv_rms, k_inv_rms, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
+        qkv, q, k, v, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
     );
 }
 
@@ -1963,8 +2070,10 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
     const __nv_bfloat16* __restrict__ q_norm, const __nv_bfloat16* __restrict__ k_norm,
     const __nv_bfloat16* __restrict__ qkv_in, const __nv_bfloat16* __restrict__ v0_buf,
     const __nv_bfloat16* __restrict__ v_lam_ptr,
+    const __nv_bfloat16* __restrict__ h_n1, const __nv_bfloat16* __restrict__ v_gate_w,
     const float* __restrict__ q_inv_rms, const float* __restrict__ k_inv_rms,
     __nv_bfloat16* __restrict__ dqkv_out, float* __restrict__ dv0_acc, float* __restrict__ dv_lam_acc,
+    float* __restrict__ dv_gate_acc, float* __restrict__ dh_n1_gate_acc,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
     int idx_bht = blockIdx.x * blockDim.y + threadIdx.y;
@@ -2009,7 +2118,17 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
     }
 
     float lam = 0.0f, dlam_local = 0.0f;
-    if (use_vresid && !is_layer0 && v_lam_ptr) {
+    float gx_lane = 0.0f, gw_lane = 0.0f;
+    bool use_gate = (use_vresid && !is_layer0 && v_gate_w != nullptr && h_n1 != nullptr);
+    if (use_gate) {
+        gx_lane = __bfloat162float(h_n1[(int64_t)(b * T + t) * D + lane]);
+        gw_lane = __bfloat162float(v_gate_w[h * 33 + lane]);
+        float dot = gx_lane * gw_lane;
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) dot += __shfl_xor_sync(0xffffffff, dot, sh);
+        dot += __bfloat162float(v_gate_w[h * 33 + 32]);
+        lam = 1.0f / (1.0f + expf(-dot));
+    } else if (use_vresid && !is_layer0 && v_lam_ptr) {
         float lv = __bfloat162float(*v_lam_ptr);
         lam = 1.0f / (1.0f + expf(-lv));
     }
@@ -2062,7 +2181,18 @@ __global__ void k_qkv_rope_qknorm_vresid_bwd(
             dv_o[e1] = __float2bfloat16(dv1);
         }
     }
-    if (use_vresid && !is_layer0 && dv_lam_acc) {
+    if (use_gate) {
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) dlam_local += __shfl_xor_sync(0xffffffff, dlam_local, sh);
+        float dz = dlam_local * lam * (1.0f - lam);
+        if (dv_gate_acc) {
+            atomicAdd(&dv_gate_acc[h * 33 + lane], dz * gx_lane);
+            if (lane == 0) atomicAdd(&dv_gate_acc[h * 33 + 32], dz);
+        }
+        if (dh_n1_gate_acc) {
+            atomicAdd(&dh_n1_gate_acc[(int64_t)(b * T + t) * 32 + lane], dz * gw_lane);
+        }
+    } else if (use_vresid && !is_layer0 && dv_lam_acc) {
         for (int sh = 16; sh > 0; sh >>= 1) dlam_local += __shfl_down_sync(0xffffffff, dlam_local, sh);
         if (lane == 0) atomicAdd(dv_lam_acc, dlam_local * lam * (1.0f - lam));
     }
@@ -2072,17 +2202,39 @@ extern "C" void tm_qkv_rope_qknorm_vresid_bwd(
     const __nv_bfloat16* dq, const __nv_bfloat16* dk, const __nv_bfloat16* dv,
     const __nv_bfloat16* q_norm, const __nv_bfloat16* k_norm,
     const __nv_bfloat16* qkv_in, const __nv_bfloat16* v0_buf, const __nv_bfloat16* v_lam_ptr,
+    const __nv_bfloat16* h_n1, const __nv_bfloat16* v_gate_w,
     const float* q_inv_rms, const float* k_inv_rms,
     __nv_bfloat16* dqkv_out, float* dv0_acc, float* dv_lam_acc,
+    float* dv_gate_acc, float* dh_n1_gate_acc,
     int B, int H, int T, int HD, int is_layer0, int use_qknorm, int use_vresid, float rope_base
 ) {
     int total = B * H * T;
     dim3 blk(32, 8);
     int grd = (total + 7) / 8;
     k_qkv_rope_qknorm_vresid_bwd<<<grd, blk, 0, s_stream>>>(
-        dq, dk, dv, q_norm, k_norm, qkv_in, v0_buf, v_lam_ptr, q_inv_rms, k_inv_rms,
-        dqkv_out, dv0_acc, dv_lam_acc, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
+        dq, dk, dv, q_norm, k_norm, qkv_in, v0_buf, v_lam_ptr, h_n1, v_gate_w, q_inv_rms, k_inv_rms,
+        dqkv_out, dv0_acc, dv_lam_acc, dv_gate_acc, dh_n1_gate_acc, B, H, T, HD, is_layer0, use_qknorm, use_vresid, rope_base
     );
+}
+
+// Add [n_tok, 32] f32 gate gradient into dst[n_tok, D] first 32 cols and zero src in one pass!
+__global__ void k_add_hn1_gate_grad(__nv_bfloat16* __restrict__ dst, float* __restrict__ src32, int n_tok, int D) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n_tok) return;
+    int c = threadIdx.x; // 0..31
+    int64_t si = (int64_t)row * 32 + c;
+    float g = src32[si];
+    src32[si] = 0.0f;
+    if (g != 0.0f) {
+        int64_t di = (int64_t)row * D + c;
+        dst[di] = __float2bfloat16(__bfloat162float(dst[di]) + g);
+    }
+}
+
+extern "C" void tm_add_hn1_gate_grad(__nv_bfloat16* dst, float* src32, int n_tok, int D) {
+    dim3 blk(32, 8);
+    int grd = (n_tok + 7) / 8;
+    k_add_hn1_gate_grad<<<grd, blk, 0, s_stream>>>(dst, src32, n_tok, D);
 }
 
 // ============================================================================

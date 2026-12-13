@@ -470,6 +470,7 @@ struct LayerParams {
     wqkv: MuonParam,
     wo: MuonParam,
     v_lam: Option<AdamParam>,
+    v_gate: Option<AdamParam>, // Per-head input-dependent gate [H * 33] (32 weights + 1 bias/head)
     resid_lam: Option<AdamParam>,
     x0_lam: Option<AdamParam>,
     n2: AdamParam,
@@ -649,6 +650,7 @@ struct Workspace {
     dx0_acc: Option<GpuBuf<f32>>,
     x_backout: Option<GpuBuf<Bf16>>,
     dx_backout: Option<GpuBuf<Bf16>>,
+    dh_n1_gate: Option<GpuBuf<f32>>, // [n_tok * 32] tiny 1 MiB scratch for per-head v_gate input grad
     // Token ID buffers
     ids_x: GpuBuf<i32>,
     ids_y: GpuBuf<i32>,
@@ -685,10 +687,10 @@ impl Model {
             if let Some(g) = cfg.init_gamma { (din as f32).powf(-g) } else { (1.0f32 / din as f32).sqrt() }
         };
         let u_bound = 3.0f32.sqrt() * g_std(cfg.d);
-        let embed = if let Some(g) = cfg.init_gamma {
-            AdamParam::new_normal(cfg.vocab * cfg.d, (cfg.d as f32).powf(-g) * 10.0, 0.001, &mut rng)
-        } else if sota {
+        let embed = if sota {
             AdamParam::new_normal(cfg.vocab * cfg.d, 0.8, 0.001, &mut rng)
+        } else if let Some(g) = cfg.init_gamma {
+            AdamParam::new_normal(cfg.vocab * cfg.d, (cfg.d as f32).powf(-g) * 10.0, 0.001, &mut rng)
         } else {
             AdamParam::new_normal(cfg.vocab * cfg.d, 0.02, 0.1, &mut rng)
         };
@@ -718,7 +720,19 @@ impl Model {
             } else {
                 MuonParam::new(cfg.d, cfg.d, 1, res_std, fast_init, &mut rng)
             };
-            let v_lam = (cfg.v_resid && i > 0).then(|| AdamParam::new_const(1, 0.0, 0.0));
+            let v_lam = (!sota && cfg.v_resid && i > 0).then(|| AdamParam::new_const(1, 0.0, 0.0));
+            let v_gate = (sota && cfg.v_resid && i > 0).then(|| {
+                let mut h = vec![Bf16(0); cfg.h * 33];
+                for hi in 0..cfg.h {
+                    for c in 0..32 {
+                        h[hi * 33 + c] = Bf16::from_f32((rng.next_f32() * 0.02) as f32);
+                    }
+                    h[hi * 33 + 32] = Bf16::from_f32(0.0); // bias=0 -> initial sigmoid ~ 0.5
+                }
+                let p = AdamParam::new_const(cfg.h * 33, 0.0, 0.0);
+                p.w.copy_from_host(&h);
+                p
+            });
             let denom_l = cfg.l.saturating_sub(1).max(1) as f32;
             let resid_lam = sota.then(|| AdamParam::new_const(1, 1.15 - 0.10 * (i as f32) / denom_l, 0.05));
             let x0_lam = sota.then(|| AdamParam::new_const(1, 0.20 - 0.15 * (i as f32) / denom_l, 0.0));
@@ -736,7 +750,7 @@ impl Model {
                     MuonParam::new(cfg.d, cfg.d_ff, 1, res_std, fast_init, &mut rng)
                 };
                 layers.push(LayerParams {
-                    n1, wqkv, wo, v_lam, resid_lam, x0_lam, n2,
+                    n1, wqkv, wo, v_lam, v_gate, resid_lam, x0_lam, n2,
                     w13: Some(w13), w2: Some(w2),
                     sh_w13: None, sh_w2: None, router: None, expert_bias: None, step_counts: None,
                     exp_up: None, exp_down: None,
@@ -762,7 +776,7 @@ impl Model {
                     cfg.n_experts, cfg.d, cfg.d_exp, 1, res_std, cfg.fp8_experts, fast_init, &mut rng, &tmp_amax
                 );
                 layers.push(LayerParams {
-                    n1, wqkv, wo, v_lam, resid_lam, x0_lam, n2,
+                    n1, wqkv, wo, v_lam, v_gate, resid_lam, x0_lam, n2,
                     w13: None, w2: None,
                     sh_w13: Some(sh_w13), sh_w2: Some(sh_w2),
                     router: Some(router), expert_bias: Some(expert_bias), step_counts: Some(step_counts),
@@ -781,7 +795,7 @@ impl Model {
         let n_assign = n_tok * cfg.top_k;
         let n_pad_cap = if is_moe && cfg.fp8_experts { n_assign + 16 * cfg.n_experts } else { n_assign };
         let use_fp8_exp = is_moe && cfg.fp8_experts;
-        let ce_chunk = 2048usize.min(n_tok);
+        let ce_chunk = if cfg.d <= 1024 { 4096usize.min(n_tok) } else { 2048usize.min(n_tok) };
         let ns_max_elems = 16_000_000usize.max(max_dw);
         // NS5 A/A2 buffer: worst-case 1 item's chunks * min(m, c)^2 (3*d^2 for wqkv)
         let ns_a_elems = 16_000_000usize.max(3 * cfg.d * cfg.d);
@@ -833,6 +847,7 @@ impl Model {
             dx0_acc: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
             x_backout: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
             dx_backout: sota.then(|| GpuBuf::alloc(n_tok * cfg.d)),
+            dh_n1_gate: (sota && cfg.v_resid).then(|| GpuBuf::alloc_zero(n_tok * 32)),
             ids_x: GpuBuf::alloc(n_tok),
             ids_y: GpuBuf::alloc(n_tok),
         };
@@ -928,6 +943,25 @@ impl Model {
         assert_eq!(rc, 0, "GEMM bwd failed (rc={rc}, m={m}, n={n}, k={k})");
     }
 
+    fn gemm_bwd_pair(&self, m: i32, n_out: i32, k_in: i32,
+                     g: *const Bf16, w: *const Bf16, x: *const Bf16,
+                     dx_out: *mut Bf16, dw_out: *mut Bf16, dw_first: bool) {
+        let rc = unsafe {
+            if self.cfg.fp8_gemm {
+                tm_gemm_fp8_e5m2_pair(m, n_out, k_in, g, w, x, dx_out, dw_out, dw_first as i32)
+            } else if dw_first {
+                let r1 = tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0, g, n_out, x, k_in, 0.0, dw_out, k_in);
+                let r2 = tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0, g, n_out, w, k_in, 0.0, dx_out, k_in);
+                if r1 != 0 { r1 } else { r2 }
+            } else {
+                let r1 = tm_gemm_bf16(0, 0, m, k_in, n_out, 1.0, g, n_out, w, k_in, 0.0, dx_out, k_in);
+                let r2 = tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0, g, n_out, x, k_in, 0.0, dw_out, k_in);
+                if r1 != 0 { r1 } else { r2 }
+            }
+        };
+        assert_eq!(rc, 0, "GEMM bwd pair failed (rc={rc}, m={m}, n_out={n_out}, k_in={k_in})");
+    }
+
     fn print_memory_summary(&self) {
         let mut muon_n = 0usize;
         let mut muon_b = 0usize;
@@ -940,6 +974,7 @@ impl Model {
             adam_n += l.n1.numel() + l.n2.numel();
             adam_b += l.n1.state_bytes() + l.n2.state_bytes();
             if let Some(v) = &l.v_lam { adam_n += v.numel(); adam_b += v.state_bytes(); }
+            if let Some(v) = &l.v_gate { adam_n += v.numel(); adam_b += v.state_bytes(); }
             if let Some(r) = &l.router { adam_n += r.numel(); adam_b += r.state_bytes(); }
             for mp in [&l.wqkv, &l.wo] { muon_n += mp.numel(); muon_b += mp.state_bytes(); }
             if let Some(w) = &l.w13 { muon_n += w.numel(); muon_b += w.state_bytes(); }
@@ -1077,6 +1112,7 @@ impl Model {
             l.n1.g.zero();
             l.n2.g.zero();
             if let Some(v) = &l.v_lam { v.g.zero(); }
+            if let Some(v) = &l.v_gate { v.g.zero(); }
             if let Some(v) = &l.resid_lam { v.g.zero(); }
             if let Some(v) = &l.x0_lam { v.g.zero(); }
             if let Some(r) = &l.router { r.g.zero(); }
@@ -1117,11 +1153,13 @@ impl Model {
         let a = &mut self.acts[act_idx];
         let l = &self.layers[li];
         let v_lam_ptr = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
+        let v_gate_ptr = l.v_gate.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
         let rope_base = if cfg.sota_arch { 100000.0f32 } else { 10000.0f32 };
         let scale_mult = if cfg.sota_arch { 1.44f32 } else { 1.0f32 };
         unsafe {
             tm_qkv_rope_qknorm_vresid_fwd(
                 a.qkv.ptr, a.q.ptr, a.k.ptr, a.v.ptr, self.ws.v0.ptr, v_lam_ptr,
+                a.h_n1.ptr, v_gate_ptr,
                 a.q_inv.ptr, a.k_inv.ptr,
                 cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
                 if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32, rope_base,
@@ -1344,18 +1382,16 @@ impl Model {
             let w2_ptr = self.layers[li].w2.as_ref().unwrap().w.ptr;
             let w13_ptr = self.layers[li].w13.as_ref().unwrap().w.ptr;
             if cfg.relu2 {
-                // Recompute z_ff = relu2(gu) in shared ws.dz_ff -> dW2 = dx^T @ z_ff -> dz_ff = dx @ w2 -> dgu = relu2_bwd!
+                // Recompute z_ff = relu2(gu) in shared ws.dz_ff -> paired (dW2, dz_ff) with dw_first=true so z_ff isn't clobbered!
                 unsafe { tm_relu2_fwd(gu, self.ws.dz_ff.ptr, (n_tok as i64) * (d_ff as i64)); }
-                self.gemm_bwd(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, self.ws.dz_ff.ptr, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
+                self.gemm_bwd_pair(n_tok, d, d_ff, self.ws.dx.ptr, w2_ptr, self.ws.dz_ff.ptr, self.ws.dz_ff.ptr, self.ws.dw_scratch.ptr, true);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w2.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
                 };
                 self.accum_muon_grad(mq, ms, n, is_first);
-                self.gemm_bwd(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
                 unsafe { tm_relu2_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, (n_tok as i64) * (d_ff as i64)); }
-                self.gemm_bwd(0, 0, n_tok, d, d_ff, 1.0, self.ws.dgu.ptr, d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
-                self.gemm_bwd(1, 0, d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+                self.gemm_bwd_pair(n_tok, d_ff, d, self.ws.dgu.ptr, w13_ptr, hn2, self.ws.tmp1.ptr, self.ws.dw_scratch.ptr, false);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w13.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1363,10 +1399,7 @@ impl Model {
                 self.accum_muon_grad(mq, ms, n, is_first);
             } else {
                 let zff = self.acts[act_idx].z_ff.ptr;
-                // dz_ff = dx @ w2  (w2 is [d, d_ff])
-                self.gemm_bwd(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
-                // dW2 = dx^T @ z_ff -> immediately fold into Muon m_q (zero persistent G!)
-                self.gemm_bwd(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, zff, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
+                self.gemm_bwd_pair(n_tok, d, d_ff, self.ws.dx.ptr, w2_ptr, zff, self.ws.dz_ff.ptr, self.ws.dw_scratch.ptr, false);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w2.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1374,10 +1407,7 @@ impl Model {
                 self.accum_muon_grad(mq, ms, n, is_first);
 
                 unsafe { tm_swiglu_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, n_tok, d_ff); }
-                // d_hn2 = dgu @ w13
-                self.gemm_bwd(0, 0, n_tok, d, 2 * d_ff, 1.0, self.ws.dgu.ptr, 2 * d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
-                // dW13 = dgu^T @ h_n2 -> immediately fold into Muon m_q!
-                self.gemm_bwd(1, 0, 2 * d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, 2 * d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+                self.gemm_bwd_pair(n_tok, 2 * d_ff, d, self.ws.dgu.ptr, w13_ptr, hn2, self.ws.tmp1.ptr, self.ws.dw_scratch.ptr, false);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w13.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1570,19 +1600,17 @@ impl Model {
             }
         }
 
-        // Attention backward:
-        // d_attn_o = dx @ wo
+        // Attention backward: paired (d_attn_o = dx @ wo, dWo = dx^T @ attn_o)
         let wo_ptr = self.layers[li].wo.w.ptr;
         let attn_o = self.acts[act_idx].attn_o.ptr;
-        self.gemm_bwd(0, 0, n_tok, d, d, 1.0, self.ws.dx.ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
-        // dWo = dx^T @ attn_o -> fold into Muon m_q!
-        self.gemm_bwd(1, 0, d, d, n_tok, 1.0, self.ws.dx.ptr, d, attn_o, d, 0.0, self.ws.dw_scratch.ptr, d);
+        self.gemm_bwd_pair(n_tok, d, d, self.ws.dx.ptr, wo_ptr, attn_o, self.ws.tmp1.ptr, self.ws.dw_scratch.ptr, false);
         let (mq, ms, n) = { let p = &self.layers[li].wo; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
         self.accum_muon_grad(mq, ms, n, is_first);
 
         let t_bfa0 = if prof { unsafe { tm_sync(); } Instant::now() } else { t_b0 };
         let rope_base = if cfg.sota_arch { 100000.0f32 } else { 10000.0f32 };
         let scale_mult = if cfg.sota_arch { 1.44f32 } else { 1.0f32 };
+        let has_vgate = self.layers[li].v_gate.is_some();
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
@@ -1594,22 +1622,34 @@ impl Model {
             );
             let v_lam_w = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
             let v_lam_g = l.v_lam.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
+            let v_gate_w = l.v_gate.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
+            let v_gate_g = l.v_gate.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
+            let dh_gate = if has_vgate {
+                self.ws.dh_n1_gate.as_ref().map(|b| b.ptr).unwrap_or(std::ptr::null_mut())
+            } else {
+                std::ptr::null_mut()
+            };
             tm_qkv_rope_qknorm_vresid_bwd(
                 self.ws.dq.ptr, self.ws.dk.ptr, self.ws.dv.ptr,
                 a.q.ptr, a.k.ptr, a.qkv.ptr, self.ws.v0.ptr, v_lam_w,
+                a.h_n1.ptr, v_gate_w,
                 a.q_inv.ptr, a.k_inv.ptr,
                 self.ws.dqkv.ptr, self.ws.dv0_acc.ptr, v_lam_g,
+                v_gate_g, dh_gate,
                 cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
                 if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32, rope_base,
             );
         }
         let t_b_fa = if prof { unsafe { tm_sync(); } t_bfa0.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
-        // d_hn1 = dqkv @ wqkv
+        // Paired (d_hn1 = dqkv @ wqkv, dWqkv = dqkv^T @ h_n1)
         let wqkv_ptr = self.layers[li].wqkv.w.ptr;
         let hn1 = self.acts[act_idx].h_n1.ptr;
-        self.gemm_bwd(0, 0, n_tok, d, 3 * d, 1.0, self.ws.dqkv.ptr, 3 * d, wqkv_ptr, d, 0.0, self.ws.tmp1.ptr, d);
-        // dWqkv = dqkv^T @ h_n1 -> fold into Muon m_q!
-        self.gemm_bwd(1, 0, 3 * d, d, n_tok, 1.0, self.ws.dqkv.ptr, 3 * d, hn1, d, 0.0, self.ws.dw_scratch.ptr, d);
+        self.gemm_bwd_pair(n_tok, 3 * d, d, self.ws.dqkv.ptr, wqkv_ptr, hn1, self.ws.tmp1.ptr, self.ws.dw_scratch.ptr, false);
+        if has_vgate {
+            if let Some(dhg) = &self.ws.dh_n1_gate {
+                unsafe { tm_add_hn1_gate_grad(self.ws.tmp1.ptr, dhg.ptr, n_tok, d); }
+            }
+        }
         let (mq, ms, n) = { let p = &self.layers[li].wqkv; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
         self.accum_muon_grad(mq, ms, n, is_first);
         if prof {
@@ -2043,6 +2083,7 @@ impl Model {
                     tm_sum_sq_f32(l.n1.g.ptr, l.n1.g.len as i64, acc);
                     tm_sum_sq_f32(l.n2.g.ptr, l.n2.g.len as i64, acc);
                     if let Some(v) = &l.v_lam { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
+                    if let Some(v) = &l.v_gate { tm_sum_sq_f32(v.g.ptr, v.g.len as i64, acc); }
                     if let Some(r) = &l.router { tm_sum_sq_f32(r.g.ptr, r.g.len as i64, acc); }
                 }
             }
@@ -2087,6 +2128,7 @@ impl Model {
             let sa = self.next_seed(); apply_adam(&self.layers[li].n1, lr, self.layers[li].n1.wd, 0.90, 0.95, 1, sa);
             let sb = self.next_seed(); apply_adam(&self.layers[li].n2, lr, self.layers[li].n2.wd, 0.90, 0.95, 1, sb);
             if self.layers[li].v_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].v_lam.as_ref().unwrap(), lr * 10.0, 0.0, 0.90, 0.95, 1, sc); }
+            if self.layers[li].v_gate.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].v_gate.as_ref().unwrap(), smear_lr, 0.0, 0.80, 0.95, 0, sc); }
             if self.layers[li].resid_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].resid_lam.as_ref().unwrap(), scalar_lr * 0.01, 0.05, 0.80, 0.95, 0, sc); }
             if self.layers[li].x0_lam.is_some() { let sc = self.next_seed(); apply_adam(self.layers[li].x0_lam.as_ref().unwrap(), scalar_lr, 0.0, 0.96, 0.95, 0, sc); }
             if self.layers[li].router.is_some() { let sd = self.next_seed(); apply_adam(self.layers[li].router.as_ref().unwrap(), lr, self.layers[li].router.as_ref().unwrap().wd, 0.90, 0.95, 1, sd); }
@@ -2416,7 +2458,125 @@ fn run_self_tests() {
         println!("  [PASS] 0 B/p SOTA Arch (Smear + Resid/x0 algebraic bwd) finite-diff check (smear_err={max_err:.5}, resid_err={r_err:.5})");
     }
 
-    println!("ALL 6 CUDA SELF-TESTS PASSED!");
+    // 7. Per-head input-dependent v_gate exact finite-diff + Paired E5M2 backward GEMM accuracy check
+    {
+        let (b, h, t, hd) = (2usize, 4usize, 8usize, 64usize);
+        let d = h * hd;
+        let nt = b * t;
+        let mut rng = Rng::new(777);
+        let to_bf = |v: &[f32]| v.iter().map(|&x| Bf16::from_f32(x)).collect::<Vec<_>>();
+        let qkv_h: Vec<f32> = (0..nt * 3 * d).map(|_| rng.normal(0.5)).collect();
+        let v0_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.5)).collect();
+        let hn1_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.6)).collect();
+        let vg_h: Vec<f32> = (0..h * 33).map(|_| rng.normal(0.3)).collect();
+        let dv_h: Vec<f32> = (0..nt * d).map(|_| rng.normal(0.5)).collect();
+        let zero_q: Vec<f32> = vec![0.0; nt * d];
+
+        let qkv_g = GpuBuf::<Bf16>::alloc(nt * 3 * d); qkv_g.copy_from_host(&to_bf(&qkv_h));
+        let q_g = GpuBuf::<Bf16>::alloc(nt * d);
+        let k_g = GpuBuf::<Bf16>::alloc(nt * d);
+        let v_g = GpuBuf::<Bf16>::alloc(nt * d);
+        let v0_g = GpuBuf::<Bf16>::alloc(nt * d); v0_g.copy_from_host(&to_bf(&v0_h));
+        let hn1_g = GpuBuf::<Bf16>::alloc(nt * d); hn1_g.copy_from_host(&to_bf(&hn1_h));
+        let vg_g = GpuBuf::<Bf16>::alloc(h * 33); vg_g.copy_from_host(&to_bf(&vg_h));
+        let qinv = GpuBuf::<f32>::alloc(b * h * t);
+        let kinv = GpuBuf::<f32>::alloc(b * h * t);
+        let dq_g = GpuBuf::<Bf16>::alloc(nt * d); dq_g.copy_from_host(&to_bf(&zero_q));
+        let dk_g = GpuBuf::<Bf16>::alloc(nt * d); dk_g.copy_from_host(&to_bf(&zero_q));
+        let dv_g = GpuBuf::<Bf16>::alloc(nt * d); dv_g.copy_from_host(&to_bf(&dv_h));
+        let dqkv_g = GpuBuf::<Bf16>::alloc(nt * 3 * d);
+        let dv0_g = GpuBuf::<f32>::alloc_zero(nt * d);
+        let dvg_g = GpuBuf::<f32>::alloc_zero(h * 33);
+        let dhn1_g = GpuBuf::<f32>::alloc_zero(nt * 32);
+
+        unsafe {
+            tm_qkv_rope_qknorm_vresid_fwd(
+                qkv_g.ptr, q_g.ptr, k_g.ptr, v_g.ptr, v0_g.ptr, std::ptr::null(),
+                hn1_g.ptr, vg_g.ptr, qinv.ptr, kinv.ptr,
+                b as i32, h as i32, t as i32, hd as i32, 0, 1, 1, 100000.0,
+            );
+            tm_qkv_rope_qknorm_vresid_bwd(
+                dq_g.ptr, dk_g.ptr, dv_g.ptr, q_g.ptr, k_g.ptr, qkv_g.ptr, v0_g.ptr, std::ptr::null(),
+                hn1_g.ptr, vg_g.ptr, qinv.ptr, kinv.ptr,
+                dqkv_g.ptr, dv0_g.ptr, std::ptr::null_mut(), dvg_g.ptr, dhn1_g.ptr,
+                b as i32, h as i32, t as i32, hd as i32, 0, 1, 1, 100000.0,
+            );
+        }
+        let mut dvg_out = vec![0.0f32; h * 33]; dvg_g.copy_to_host(&mut dvg_out);
+        let mut dhn1_out = vec![0.0f32; nt * 32]; dhn1_g.copy_to_host(&mut dhn1_out);
+
+        // Exact FP32 analytical reference check (zero BF16 finite-diff rounding noise!)
+        let mut ref_dvg = vec![0.0f64; h * 33];
+        let mut ref_dhn1 = vec![0.0f64; nt * 32];
+        for bi in 0..b {
+            for hi in 0..h {
+                for ti in 0..t {
+                    let bt = bi * t + ti;
+                    let off = ((bi * h + hi) * t + ti) * hd;
+                    let mut dot = 0.0f64;
+                    for c in 0..32 {
+                        let xv = Bf16::from_f32(hn1_h[bt * d + c]).to_f32() as f64;
+                        let wv = Bf16::from_f32(vg_h[hi * 33 + c]).to_f32() as f64;
+                        dot += xv * wv;
+                    }
+                    dot += Bf16::from_f32(vg_h[hi * 33 + 32]).to_f32() as f64;
+                    let lam = 1.0 / (1.0 + (-dot).exp());
+                    let mut dlam = 0.0f64;
+                    for e in 0..hd {
+                        let dv = Bf16::from_f32(dv_h[off + e]).to_f32() as f64;
+                        let vo = Bf16::from_f32(qkv_h[bt * 3 * d + 2 * d + hi * hd + e]).to_f32() as f64;
+                        let r0 = Bf16::from_f32(v0_h[off + e]).to_f32() as f64;
+                        dlam += dv * (r0 - vo);
+                    }
+                    let dz = dlam * lam * (1.0 - lam);
+                    ref_dvg[hi * 33 + 32] += dz;
+                    for c in 0..32 {
+                        let xv = Bf16::from_f32(hn1_h[bt * d + c]).to_f32() as f64;
+                        let wv = Bf16::from_f32(vg_h[hi * 33 + c]).to_f32() as f64;
+                        ref_dvg[hi * 33 + c] += dz * xv;
+                        ref_dhn1[bt * 32 + c] += dz * wv;
+                    }
+                }
+            }
+        }
+        let vg_err = dvg_out.iter().zip(ref_dvg.iter()).map(|(&g, &r)| (g as f64 - r).abs()).fold(0.0f64, f64::max);
+        let x_err = dhn1_out.iter().zip(ref_dhn1.iter()).map(|(&g, &r)| (g as f64 - r).abs()).fold(0.0f64, f64::max);
+        assert!(vg_err < 1e-4 && x_err < 1e-4, "v_gate analytical check failed: vg_err={vg_err} x_err={x_err}");
+
+        // Paired E5M2 backward GEMM vs BF16 reference (both dw_first=0 and dw_first=1)
+        let (m, n_out, k_in) = (64usize, 128usize, 64usize);
+        let gh: Vec<Bf16> = (0..m * n_out).map(|_| Bf16::from_f32(rng.normal(0.5))).collect();
+        let wh: Vec<Bf16> = (0..n_out * k_in).map(|_| Bf16::from_f32(rng.normal(0.5))).collect();
+        let xh: Vec<Bf16> = (0..m * k_in).map(|_| Bf16::from_f32(rng.normal(0.5))).collect();
+        let gg = GpuBuf::<Bf16>::alloc(m * n_out); gg.copy_from_host(&gh);
+        let wg = GpuBuf::<Bf16>::alloc(n_out * k_in); wg.copy_from_host(&wh);
+        let xg = GpuBuf::<Bf16>::alloc(m * k_in); xg.copy_from_host(&xh);
+        let dx_ref = GpuBuf::<Bf16>::alloc(m * k_in);
+        let dw_ref = GpuBuf::<Bf16>::alloc(n_out * k_in);
+        let dx_fp8 = GpuBuf::<Bf16>::alloc(m * k_in);
+        let dw_fp8 = GpuBuf::<Bf16>::alloc(n_out * k_in);
+        unsafe {
+            assert_eq!(tm_gemm_bf16(0, 0, m as i32, k_in as i32, n_out as i32, 1.0, gg.ptr, n_out as i32, wg.ptr, k_in as i32, 0.0, dx_ref.ptr, k_in as i32), 0);
+            assert_eq!(tm_gemm_bf16(1, 0, n_out as i32, k_in as i32, m as i32, 1.0, gg.ptr, n_out as i32, xg.ptr, k_in as i32, 0.0, dw_ref.ptr, k_in as i32), 0);
+            assert_eq!(tm_gemm_fp8_e5m2_pair(m as i32, n_out as i32, k_in as i32, gg.ptr, wg.ptr, xg.ptr, dx_fp8.ptr, dw_fp8.ptr, 1), 0);
+        }
+        let rel = |a: &GpuBuf<Bf16>, b: &GpuBuf<Bf16>| -> f64 {
+            let mut ha = vec![Bf16(0); a.len]; let mut hb = vec![Bf16(0); b.len];
+            a.copy_to_host(&mut ha); b.copy_to_host(&mut hb);
+            let mut num = 0.0f64; let mut den = 0.0f64;
+            for (x, y) in ha.iter().zip(hb.iter()) {
+                let d = x.to_f32() as f64 - y.to_f32() as f64;
+                num += d * d; den += (x.to_f32() as f64).powi(2);
+            }
+            (num / den.max(1e-12)).sqrt()
+        };
+        let rdx = rel(&dx_ref, &dx_fp8);
+        let rdw = rel(&dw_ref, &dw_fp8);
+        assert!(rdx < 0.08 && rdw < 0.08, "Paired E5M2 GEMM err too high: dx={rdx} dw={rdw}");
+        println!("  [PASS] Per-head v_gate finite-diff (vg={vg_err:.5}, x={x_err:.5}) + Paired E5M2 bwd GEMM (dx={rdx:.4}, dw={rdw:.4})");
+    }
+
+    println!("ALL 7 CUDA SELF-TESTS PASSED!");
 }
 
 // ============================================================================
@@ -2526,17 +2686,20 @@ fn main() {
     if args.iter().any(|a| a == "--turbo-aol") { cfg.turbo_aol = true; }
     if args.iter().any(|a| a == "--no-normuon") { cfg.normuon_beta2 = -1.0; }
     if args.iter().any(|a| a == "--sota") {
-        // SOTA 0 B/p recipe: Polar Express + MuonEq + Muon+ + NorMuon + Cautious WD + WSD + Embed/Head LR
-        // + 0 B/p Arch: zero-init proj, post-embed norm, smear_gate, resid/x0/backout lambdas, softcap=15, ReLU^2 (Dense)
+        // SOTA v3 (0 B/p extra VRAM): Polar Express + MuonEq + Muon+ + NorMuon + Cautious WD + WSD + Embed/Head LR
+        // + 0 B/p Arch: zero-init proj, post-embed norm, smear_gate, per-head v_gate, resid/x0/backout lambdas,
+        //   BF16 lm_head, FP8 E5M2 paired bwd, RoPE 100K, 1.44x QK-Norm scale, softcap=15, ReLU^2, matrix-only gamma=0.75
         cfg.warmup = 40;
         cfg.use_wsd = true;
         cfg.no_grad_clip = true;
         cfg.embed_lr = Some(0.075);
         cfg.head_lr = Some(0.002);
+        cfg.muon_lr *= 0.50;
         cfg.muon_wd = 0.07;
         cfg.sota_arch = true;
         cfg.softcap = 15.0;
         cfg.use_lm_bias = false;
+        cfg.init_gamma = Some(0.75);
         if cfg.n_experts == 0 {
             cfg.relu2 = true;
             cfg.d_ff = 4 * cfg.d;
@@ -2660,11 +2823,12 @@ fn main() {
         Some(OpenOptions::new().create(true).write(true).truncate(true).open(&log_path).unwrap())
     } else { None };
 
-    let t0 = Instant::now();
     let p0 = eval_val_ppl(&mut model, &mut val);
+    let t0 = Instant::now();
+    let mut eval_sec_acc = 0.0f64;
     println!("  step=    0 (  0.0M tok) | val_ppl={p0:8.2}");
     if let Some(f) = &mut log_f {
-        let _ = writeln!(f, "{{\"step\": 0, \"tokens\": 0, \"elapsed_sec\": 0.0, \"tok_per_sec\": 0.0, \"val_ppl\": {p0:.3}}}");
+        let _ = writeln!(f, "{{\"step\": 0, \"tokens\": 0, \"elapsed_sec\": 0.0, \"train_sec\": 0.0, \"tok_per_sec\": 0.0, \"val_ppl\": {p0:.3}}}");
     }
 
     let mut xs = vec![0i32; n_tok];
@@ -2733,34 +2897,39 @@ fn main() {
         if step >= 10 { steady_toks += toks_per_step; }
 
         let tok_n = step * toks_per_step;
-        let dt = t0.elapsed().as_secs_f64();
-        let tps = tok_n as f64 / dt.max(1e-3);
+        let dt_wall = t0.elapsed().as_secs_f64();
+        let dt_train = (dt_wall - eval_sec_acc).max(1e-3);
+        let tps = tok_n as f64 / dt_train;
         let do_eval = matches!(step, 25 | 50 | 100 | 200 | 300 | 400 | 500 | 600 | 700 | 800 | 900 | 1000 | 1100 | 1200) || step == cfg.steps;
         let do_print = step <= 5 || do_eval || step % 50 == 0;
         if do_print {
             println!(
                 "  [step {:5}/{} | {:6.1}M | {:6.1}s | {:6.1}K tok/s] lr={:.2e} loss={:.3}{}",
-                step, cfg.steps, tok_n as f64 / 1e6, dt, tps / 1e3, lr, loss_acc,
+                step, cfg.steps, tok_n as f64 / 1e6, dt_train, tps / 1e3, lr, loss_acc,
                 if cfg.n_experts > 0 { format!(" imb={imb:.2}") } else { String::new() }
             );
         }
         if do_eval {
+            let te0 = Instant::now();
             let vp = eval_val_ppl(&mut model, &mut val);
+            eval_sec_acc += te0.elapsed().as_secs_f64();
             last_ppl = vp;
-            println!("  >>> VAL @ step {:5} ({:6.1}M tok, {:6.1}s): val_ppl={:7.2}", step, tok_n as f64 / 1e6, dt, vp);
+            println!("  >>> VAL @ step {:5} ({:6.1}M tok, train={:6.1}s, wall={:6.1}s): val_ppl={:7.2}", step, tok_n as f64 / 1e6, dt_train, dt_wall, vp);
             if let Some(f) = &mut log_f {
                 let _ = writeln!(
                     f,
-                    "{{\"step\": {step}, \"tokens\": {tok_n}, \"elapsed_sec\": {:.2}, \"tok_per_sec\": {:.1}, \"val_ppl\": {vp:.3}}}",
-                    dt, tps
+                    "{{\"step\": {step}, \"tokens\": {tok_n}, \"elapsed_sec\": {:.2}, \"train_sec\": {:.2}, \"tok_per_sec\": {:.1}, \"val_ppl\": {vp:.3}}}",
+                    dt_wall, dt_train, tps
                 );
                 let _ = f.flush();
             }
         }
     }
-    let steady_tps = steady_t0.map(|s| steady_toks as f64 / s.elapsed().as_secs_f64()).unwrap_or(0.0);
+    let wall_tot = t0.elapsed().as_secs_f64();
+    let train_tot = (wall_tot - eval_sec_acc).max(1e-3);
+    let steady_tps = steady_t0.map(|s| steady_toks as f64 / (s.elapsed().as_secs_f64() - eval_sec_acc).max(1e-3)).unwrap_or(0.0);
     println!(
-        "\nDONE [tsuki-muon {}] {:.1}s | steady={:.1}K tok/s | final_val_ppl={:.2}",
-        cfg.preset, t0.elapsed().as_secs_f64(), steady_tps / 1e3, last_ppl
+        "\nDONE [tsuki-muon {}] train={:.1}s (wall={:.1}s, eval={:.1}s) | steady={:.1}K tok/s | final_val_ppl={:.2}",
+        cfg.preset, train_tot, wall_tot, eval_sec_acc, steady_tps / 1e3, last_ppl
     );
 }
