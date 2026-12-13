@@ -20,6 +20,8 @@ impl Bf16 {
 
 extern "C" {
     pub fn tm_init(fp8_scratch_mb: i32) -> i32;
+    pub fn tm_has_fp8_tc() -> i32;
+    pub fn tm_sm_version() -> i32;
     pub fn tm_malloc(bytes: usize) -> *mut c_void;
     pub fn tm_free(p: *mut c_void);
     pub fn tm_memset_zero(p: *mut c_void, bytes: usize) -> i32;

@@ -15,6 +15,8 @@
 static cudaStream_t s_stream = nullptr;
 static cublasHandle_t s_cublas = nullptr;
 static cublasLtHandle_t s_cublaslt = nullptr;
+static bool s_has_fp8_tc = false;
+static int s_sm_version = 0;
 static void* s_lt_ws = nullptr;
 static const size_t S_LT_WS_BYTES = 32ULL * 1024ULL * 1024ULL;
 
@@ -62,6 +64,14 @@ static std::unordered_map<uint64_t, TmFp8Plan> s_fp8_cache;
 // 0. Runtime Init & Memory Management
 // ============================================================================
 extern "C" int tm_init(int fp8_scratch_mb) {
+    if (s_sm_version == 0) {
+        int dev = 0, maj = 0, min = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+        s_sm_version = maj * 10 + min;
+        s_has_fp8_tc = (maj > 8) || (maj == 8 && min >= 9); // Ada sm_89+, Hopper sm_90+, Blackwell sm_120+
+    }
     if (!s_stream) {
         TM_CHECK_CUDA(cudaStreamCreateWithFlags(&s_stream, cudaStreamNonBlocking));
     }
@@ -83,16 +93,21 @@ extern "C" int tm_init(int fp8_scratch_mb) {
             TM_CHECK_CUDA(cudaMalloc(&s_exp_lt_ws[i], S_EXP_LT_WS_BYTES));
         }
     }
-    size_t want = (size_t)(fp8_scratch_mb > 0 ? fp8_scratch_mb : 32) * 1024ULL * 1024ULL;
-    if (want > s_fp8_cap) {
-        if (s_fp8_a) cudaFree(s_fp8_a);
-        if (s_fp8_b) cudaFree(s_fp8_b);
-        TM_CHECK_CUDA(cudaMalloc(&s_fp8_a, want));
-        TM_CHECK_CUDA(cudaMalloc(&s_fp8_b, want));
-        s_fp8_cap = want;
+    if (s_has_fp8_tc) {
+        size_t want = (size_t)(fp8_scratch_mb > 0 ? fp8_scratch_mb : 32) * 1024ULL * 1024ULL;
+        if (want > s_fp8_cap) {
+            if (s_fp8_a) cudaFree(s_fp8_a);
+            if (s_fp8_b) cudaFree(s_fp8_b);
+            TM_CHECK_CUDA(cudaMalloc(&s_fp8_a, want));
+            TM_CHECK_CUDA(cudaMalloc(&s_fp8_b, want));
+            s_fp8_cap = want;
+        }
     }
     return 0;
 }
+
+extern "C" int tm_has_fp8_tc() { return s_has_fp8_tc ? 1 : 0; }
+extern "C" int tm_sm_version() { return s_sm_version; }
 
 extern "C" void* tm_malloc(size_t bytes) {
     void* p = nullptr;
@@ -480,7 +495,7 @@ extern "C" int tm_gemm_fp8_e5m2_bf16(
     int exp_lda = trans_a ? m : k;
     int exp_ldb = trans_b ? k : n;
     int64_t nA = (int64_t)m * k, nB = (int64_t)n * k;
-    if (!s_cublaslt || (m & 15) || (n & 15) || (k & 15) || lda != exp_lda || ldb != exp_ldb
+    if (!s_has_fp8_tc || !s_cublaslt || (m & 15) || (n & 15) || (k & 15) || lda != exp_lda || ldb != exp_ldb
         || (size_t)nA > s_fp8_cap || (size_t)nB > s_fp8_cap || m < 16 || n < 16 || k < 16) {
         return tm_gemm_bf16(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     }
@@ -548,7 +563,7 @@ extern "C" int tm_gemm_fp8_e5m2_pair(
     int64_t nG = (int64_t)m * n_out;
     int64_t nW = (int64_t)n_out * k_in;
     int64_t nX = (int64_t)m * k_in;
-    if (!s_cublaslt || (m & 15) || (n_out & 15) || (k_in & 15) || m < 16 || n_out < 16 || k_in < 16
+    if (!s_has_fp8_tc || !s_cublaslt || (m & 15) || (n_out & 15) || (k_in & 15) || m < 16 || n_out < 16 || k_in < 16
         || (size_t)nG > s_fp8_cap || (size_t)nW > s_fp8_cap || (size_t)nX > s_fp8_cap) {
         if (dw_first) {
             int r1 = tm_gemm_bf16(1, 0, n_out, k_in, m, 1.0f, g, n_out, x, k_in, 0.0f, dw_out, k_in);
@@ -627,7 +642,7 @@ extern "C" int tm_gemm_fp8_bf16(
     int exp_lda = trans_a ? m : k;
     int exp_ldb = trans_b ? k : n;
     int64_t nA = (int64_t)m * k, nB = (int64_t)n * k;
-    if (!s_cublaslt || (m & 15) || (n & 15) || (k & 15) || lda != exp_lda || ldb != exp_ldb
+    if (!s_has_fp8_tc || !s_cublaslt || (m & 15) || (n & 15) || (k & 15) || lda != exp_lda || ldb != exp_ldb
         || (size_t)nA > s_fp8_cap || (size_t)nB > s_fp8_cap || m < 16 || n < 16 || k < 16) {
         return tm_gemm_bf16(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
     }
@@ -688,8 +703,8 @@ extern "C" int tm_gemm_bf16_x_fp8w(
 ) {
     const __nv_fp8_e4m3* w_fp8 = reinterpret_cast<const __nv_fp8_e4m3*>(w_fp8_u8);
     int64_t nA = (int64_t)m * k, nW = (int64_t)n * k;
-    // Fast path: native Blackwell FP8 Tensor Core GEMM (m,n,k multiples of 16)
-    if (s_cublaslt && m >= 16 && !(m & 15) && !(n & 15) && !(k & 15)
+    // Fast path: native FP8 Tensor Core GEMM (sm_89+ Ada/Hopper/Blackwell, m,n,k multiples of 16)
+    if (s_has_fp8_tc && s_cublaslt && m >= 16 && !(m & 15) && !(n & 15) && !(k & 15)
         && (size_t)nA <= s_fp8_cap && (w_trans || (size_t)nW <= s_fp8_cap)) {
         k_tm_zero1<<<1, 1, 0, s_stream>>>(s_fp8_scales);
         int ga = (int)std::min<int64_t>(256, std::max<int64_t>(1, ((nA >> 3) + 255) / 256));
@@ -755,7 +770,7 @@ extern "C" int tm_gemm_bf16_x_fp8w_pad(
     int m_pad = (m + 15) & ~15;
     const __nv_fp8_e4m3* w_fp8 = reinterpret_cast<const __nv_fp8_e4m3*>(w_fp8_u8);
     int64_t nA = (int64_t)m * k, nAp = (int64_t)m_pad * k, nW = (int64_t)n * k;
-    if (s_cublaslt && m >= 8 && !(n & 15) && !(k & 15) && (size_t)nAp <= s_fp8_cap && (w_trans || (size_t)nW <= s_fp8_cap)) {
+    if (s_has_fp8_tc && s_cublaslt && m >= 8 && !(n & 15) && !(k & 15) && (size_t)nAp <= s_fp8_cap && (w_trans || (size_t)nW <= s_fp8_cap)) {
         k_tm_zero1<<<1, 1, 0, s_stream>>>(s_fp8_scales);
         int ga = (int)std::min<int64_t>(256, std::max<int64_t>(1, ((nA >> 3) + 255) / 256));
         k_tm_bf16_amax<<<ga, 256, 0, s_stream>>>(a_bf16, nA, &s_fp8_scales[0]);

@@ -2952,6 +2952,19 @@ fn main() {
     let fp8_need_mb = (((n_tok_cfg * max_act_cols).max(max_w_elems) + 1_048_575) / 1_048_576 + 16).max(64);
     let fp8_mb = if cfg.fp8_gemm || cfg.fp8_experts { fp8_need_mb as i32 } else { 8 };
     unsafe { assert_eq!(tm_init(fp8_mb), 0); }
+    let has_fp8_tc = unsafe { tm_has_fp8_tc() != 0 };
+    let sm_ver = unsafe { tm_sm_version() };
+    if !has_fp8_tc {
+        if cfg.fp8_experts {
+            eprintln!("[yunagi] ERROR: --fp8-experts requires sm_89+ (Ada/Hopper/Blackwell FP8 Tensor Cores), detected sm_{sm_ver}.");
+            eprintln!("         Use BF16 Zero-G (--no-fp8-experts, 3.02 B/p) on Ampere sm_80/86 GPUs.");
+            std::process::exit(1);
+        }
+        if cfg.fp8_gemm {
+            println!("  [yunagi] GPU is sm_{sm_ver} (< sm_89): auto-disabling --fp8-gemm -> native BF16 Tensor Cores (zero FP8 fallback overhead)");
+            cfg.fp8_gemm = false;
+        }
+    }
 
     let mut model = Model::new(cfg.clone(), synth);
     if let Some(ref dump_path) = cfg.dump_init {
