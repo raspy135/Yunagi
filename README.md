@@ -26,16 +26,18 @@ Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine w
 - Running Yunagi with `--no-ogate --no-unet` (SOTA v3) reaches `200.9k tok/s`, `49.91` final PPL, and hits `50.54` in `190.8s` train (`38.3M` tokens).
 - `nanochat d12` carries `151M` lookup Value Embedding parameters (`286M` total); Yunagi carries zero Value Embeddings (`135M` total). `40M` tokens (`~0.3 tok/param`) verifies early-to-mid convergence — longer-horizon (`200M+` tokens) scaling against `nanochat`'s Value Embeddings is not yet tested.
 
-### 2. Single-GPU Capacity Without CPU Offloading
+### 2. Single-GPU Capacity Without CPU Offloading (SOTA v4 + VRAM Engram)
 
-Live hardware measurement on **`10.21B-A1.15B` MoE** (`24L, D=2048, E=64 top-4 + shared, T=1024`, activation checkpointing): **`20.14 GiB` static / `23.61 GiB` live peak VRAM** (vs `~59 GiB` for 8-bit AdamW and `~154 GiB` for FP32 AdamW).
+Live hardware measurement on **`10.21B-A1.15B` MoE** (`24L, D=2048, E=64 top-4 + shared, T=1024`, activation checkpointing): **`20.14 GiB` static / `23.61 GiB` live peak VRAM** (vs `~59 GiB` for 8-bit AdamW and `~154 GiB` for FP32 AdamW). With **SOTA v4 + on-GPU VRAM Engram (`4.13 B/p`)** enabled completely inside VRAM (zero CPU offloading):
 
-| Single GPU | Stock AdamW (`16 B/p`) | 8-bit AdamW (`6 B/p`) | Yunagi Dense (`3.02 B/p`) | Yunagi FP8-SR MoE (`2.02 B/p`, `sm_89+`) |
+| Single GPU | Stock AdamW (`16 B/p`) | 8-bit AdamW (`6 B/p`) | Yunagi SOTA v4 Dense (`3.02 B/p` + VRAM Engram) | Yunagi SOTA v4 FP8-SR MoE (`2.02 B/p` + VRAM Engram, `sm_89+`) |
 |---|---|---|---|---|
-| **16 GB** (RTX 4060 Ti / 5060 Ti / 5070 Ti / 5080) | ~0.8B | ~2.0B | ~4.2B dense | ~6.5B-A0.7B MoE |
-| **24 GB** (RTX 4090 · 3090 BF16) | ~1.3B | ~3.3B | ~6.8B dense | **10.2B-A1.15B** (`23.6 GiB` live, 4090+) |
-| **32 GB** (RTX 5090) | ~1.8B | ~4.6B | ~9.2B dense | ~14B-A1.5B MoE |
-| **96 GB** (RTX PRO 6000) | ~5.5B | ~14B | ~28B dense | ~42B-A4B MoE |
+| **16 GB** (RTX 4060 Ti / 5060 Ti / 5070 Ti / 5080) | ~0.8B | ~2.0B | ~3.0B + 512M Engram *(~3.7B w/ DRAM Engram)* | ~5.5B-A0.6B + 512M Engram *(~6.5B w/ DRAM Engram)* |
+| **24 GB** (RTX 4090 · 3090 BF16) | ~1.3B | ~3.3B | ~6.0B + 512M Engram *(~6.6B w/ DRAM Engram)* | ~8.5B-A1B + 1B Engram *(**10.2B-A1.15B** + 2B DRAM Engram, 4090+)* |
+| **32 GB** (RTX 5090) | ~1.8B | ~4.6B | ~8.0B + 1B Engram *(~9.0B w/ DRAM Engram)* | ~12B-A1.2B + 1B Engram *(**15B-A1.15B** + 4B DRAM Engram)* |
+| **96 GB** (RTX PRO 6000) | ~5.5B | ~14B | ~25B + 3B Engram *(~28B w/ DRAM Engram)* | ~38B-A3.5B + 4B Engram *(~42B w/ DRAM Engram)* |
+
+*Note: All default `configs/*.conf` profiles place the Engram table in Host DRAM (`engram_device = dram`, `+0.13 GiB` VRAM, `-2.5%` tok/s) to preserve full backbone VRAM capacity, or you can pass `--engram-device vram` for 100% on-GPU execution shown above.*
 
 ### 3. Blackwell NVFP4 MoE Experts (`sm_120`, Experts-Only)
 
@@ -128,45 +130,45 @@ yunagi --self-test
 ```
 
 ### 2. Model Profiles (`configs/*.conf`)
-All model architectures (dense, MoE, and Engram) live as plain-text `key = value` files under [`configs/`](configs/). Copy and edit any file to create a custom model profile — CLI flags stay focused on runtime, data, checkpointing, and hardware overrides.
+All model architectures (dense, MoE, Engram, and frontier extensions) live as plain-text `key = value` files under [`configs/`](configs/). For best Time-to-PPL out of the box, **SOTA v4 + Host-DRAM Engram** (`+0 GiB` static VRAM) is enabled by default across all profiles — pass `--engram-device vram` if you have spare VRAM, or `--no-engram` to disable Engram.
 
-| Dense Profiles | Params | Static VRAM | Target GPU | MoE Profiles | Total / Active | Static VRAM | Target GPU |
-|---|---:|---:|---|---|---:|---:|---|
-| `dense-135m.conf` | `135M` | `~0.8 GiB` | 4–8 GB+ | `moe-518m.conf` | `518M / 136M` | `~1.9 GiB` | 8 GB+ |
-| `dense-135m-engram150m.conf` | `286M` *(136M act)* | `~1.9 GiB` | 8–12 GB+ | `moe-1.5b.conf` | `1.49B / 236M` | `~3.2 GiB` | 8–12 GB |
-| `dense-350m.conf` | `336M` | `~1.2 GiB` | 8 GB+ | `moe-4b.conf` | `3.57B / 423M` | `~7.3 GiB` | 12–16 GB |
-| `dense-500m.conf` | `514M` | `~1.8 GiB` | 8–12 GB | `moe-7b.conf` | `6.98B / 748M` | `~14.0 GiB` | 16–24 GB |
-| `dense-1b.conf` | `1.05B` | `~3.5 GiB` | 8–12 GB | `moe-10b.conf` / `-coarse.conf` | `10.2B / 1.15B` | `~20.3 GiB` | 24–32 GB |
-| `dense-2b.conf` | `2.03B` | `~6.4 GiB` | 12–16 GB | `moe-15b.conf` / `-coarse.conf` | `15.0B / 1.15B` | `~29.4 GiB` | 32 GB (5090) |
-| `dense-4b.conf` | `4.03B` | `~12.2 GiB` | 16–24 GB | `moe-15b-engram4b.conf` | `19.0B / 1.16B` | `~29.3 GiB` *(+15.4G RAM)* | 32 GB + 32G RAM |
-| `dense-7b.conf` | `7.11B` | `~21.1 GiB` | 24–32 GB | `moe-20b.conf` / `moe-40b.conf` | `20.2B` / `40.1B` | `~39.6` / `~77.7 GiB` | 48–96 GB |
-| `dense-135m-frontier.conf` | `143.6M` *(135M inf)* | `~0.73 GiB` | 8 GB | `moe-4b-frontier.conf` | `3.5B / 420M` *(30 eff L)* | `~7.3 GiB` | 12–16 GB+ |
-| `dense-1b-frontier.conf` | `0.95B` *(0.90B inf)* | `~3.2 GiB` | 8–12 GB+ | *(All 5 frontier extensions configurable in any `.conf`)* | — | — | — |
+| Dense Profiles | Active + Engram | Static VRAM (+DRAM) | Target GPU | MoE Profiles | Active + MoE + Engram | Static VRAM (+DRAM) | Target GPU |
+|---|---|---|---|---|---|---|---|
+| `dense-135m.conf` | `135M + 64M` | `~0.72 GiB` *(+0.26G)* | 4–8 GB+ | `moe-518m.conf` | `136M / 518M + 128M` | `~1.9 GiB` *(+0.5G)* | 8 GB+ |
+| `dense-135m-engram150m.conf` | `136M + 150M` *(VRAM)* | `~1.9 GiB` | 8–12 GB+ | `moe-1.5b.conf` | `236M / 1.5B + 256M` | `~3.2 GiB` *(+1.1G)* | 8–12 GB |
+| `dense-350m.conf` | `336M + 150M` | `~1.2 GiB` *(+0.6G)* | 8 GB+ | `moe-4b.conf` | `423M / 3.6B + 1B` | `~7.3 GiB` *(+4.1G)* | 12–16 GB |
+| `dense-500m.conf` | `514M + 256M` | `~1.8 GiB` *(+1.1G)* | 8–12 GB | `moe-7b.conf` | `748M / 7.0B + 2B` | `~14.0 GiB` *(+8.2G)* | 16–24 GB |
+| `dense-1b.conf` | `0.97B + 512M` | `~3.3 GiB` *(+2.1G)* | 8–12 GB | `moe-10b.conf` / `-coarse.conf` | `1.15B / 10.2B + 2B` | `~20.3 GiB` *(+8.2G)* | 24–32 GB |
+| `dense-2b.conf` | `1.97B + 1B` | `~6.2 GiB` *(+4.1G)* | 12–16 GB | `moe-15b.conf` / `-coarse.conf` | `1.15B / 15.0B + 4B` | `~29.4 GiB` *(+15.4G)* | 32 GB (5090) |
+| `dense-4b.conf` | `3.73B + 2B` | `~11.3 GiB` *(+8.2G)* | 16–24 GB | `moe-15b-engram4b.conf` | `1.16B / 15.0B + 4B` | `~29.3 GiB` *(+15.4G)* | 32 GB + 32G RAM |
+| `dense-7b.conf` | `6.58B + 2B` | `~19.6 GiB` *(+8.2G)* | 24–32 GB | `moe-20b.conf` / `moe-40b.conf` | `20B` / `40B + 4B` | `~39.6` / `~77.7 GiB` | 48–96 GB |
+| `dense-135m-frontier.conf` | `135M` *(18 eff L + MTP + 64M)* | `~0.74 GiB` *(+0.26G)* | 8 GB | `moe-4b-frontier.conf` | `384M / 3.5B` *(30 eff L + 1B)* | `~7.1 GiB` *(+4.1G)* | 12–16 GB+ |
+| `dense-1b-frontier.conf` | `0.91B` *(GQA+SWA+AttnRes+MTP+512M)* | `~3.0 GiB` *(+2.1G)* | 8–12 GB+ | *(All 5 frontier extensions configurable in any `.conf`)* | — | — | — |
 
 ### 3. Synthetic Throughput & Live VRAM Check (No Dataset Required)
 ```bash
-# 350M Dense FP8 (SOTA v4)
+# 350M Dense SOTA v4 + 150M DRAM Engram
 yunagi --config configs/dense-350m.conf --synth --steps 5
 
-# 10.2B-A1.15B Coarse ReLU^2 MoE with Blackwell NVFP4 Experts (fits 24-32 GB GPU)
+# 10.2B-A1.15B Coarse ReLU^2 MoE + 2B DRAM Engram with Blackwell NVFP4 Experts (fits 24-32 GB GPU)
 yunagi --config configs/moe-10b-coarse.conf --nvfp4-experts --synth --steps 4
 
 # 15B-A1B + 4B Host-DRAM Engram (19.05B total, ~29.3 GiB static VRAM + 15.4 GiB Host DRAM)
-yunagi --config configs/moe-15b-engram4b.conf --nvfp4-experts --synth --steps 4
+yunagi --config configs/moe-15b-coarse.conf --nvfp4-experts --synth --steps 4
 ```
 
 ### 4. Pretraining, Zero-Tax Resume & Native SFT
 Prepare FineWeb-Edu shards (optional Python helper in [scripts/prep_fineweb.py](scripts/prep_fineweb.py)) or supply any flat little-endian `uint16` token file (`vocab=32768`):
 ```bash
-# Pretrain with atomic zero-tax resumable snapshots (TSK2 v2)
-yunagi --config configs/dense-135m.conf --sota --fp8-gemm \
+# Pretrain with SOTA v4 + Engram (defaults in dense-135m.conf) & atomic zero-tax snapshots (TSK2 v2)
+yunagi --config configs/dense-135m.conf \
   --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
   --save-resume checkpoints/run.tsk2 --ckpt-every 2000 --keep-last 3 \
   --log logs/run.jsonl
 
 # Resume seamlessly with zero tax (exact step, RNG, optimizer & Engram state)
 # Tip: create a 'PAUSE' file in the working directory to snapshot cleanly and exit on demand.
-yunagi --config configs/dense-135m.conf --sota --fp8-gemm \
+yunagi --config configs/dense-135m.conf \
   --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
   --resume checkpoints/run.tsk2 --save-resume checkpoints/run.tsk2 --log logs/run.jsonl
 
@@ -212,7 +214,7 @@ All five modern architecture extensions (inspired by Qwen3.5/4, Inkling-2, DeepS
 | `--fp8-gemm` / `--no-fp8-gemm` | Dynamic FP8 `E4M3` fwd / paired `E5M2` bwd GEMMs (`sm_89+`; auto-disables cleanly on `sm_80/86`) |
 | `--fp8-experts` / `--no-fp8-experts` | Native `2.02 B/p` FP8-SR MoE experts (`sm_89+` required) |
 | `--nvfp4-experts` / `--cache-fp4-wt` | Blackwell `sm_100+/120` NVFP4 (`E2M1` + `VEC16_UE4M3`) MoE experts (keeps `2.02 B/p` FP8-SR master weights; optional cached `W_fp4`+`W_fp4^T`) |
-| `--engram` / `--engram-device dram\|vram` | Enable Qwen4 / DeepSeek-style hashed $n$-gram Engram memory (`4.13 B/p` lazy sparse Row-Adam) and choose Host DRAM or GPU VRAM |
+| `--engram` / `--no-engram` / `--engram-device dram\|vram` | Toggle Qwen4 / DeepSeek-style hashed $n$-gram Engram memory (`4.13 B/p` lazy sparse Row-Adam) and choose Host DRAM or GPU VRAM |
 | `--engram-params <N>` / `--engram-lr <F>` | Override Engram table size (e.g. `150m`, `4b`) or sparse table LR |
 | `--grad-ckpt` / `--no-grad-ckpt` / `--ckpt-layers <K>` | Full, disabled, or selective first-`K` layer activation checkpointing |
 | `--cache-fp8-wt` / `--auto-vram` | Cache transposed `W_fp8^T` (or `W_fp4`+`W_fp4^T`) or auto-tune checkpointing + caching to available VRAM |

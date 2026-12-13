@@ -4657,7 +4657,7 @@ fn main() {
                 i += 1; /* handled below */
             }
             "--cache-fp8-wt" | "--cache-fp4-wt" | "--auto-vram" | "--sota" | "--sft"
-            | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--engram" | "--profile" => {
+            | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--engram" | "--no-engram" | "--profile" => {
                 /* handled below */
             }
             other => {
@@ -4759,6 +4759,7 @@ fn main() {
     if args.iter().any(|a| a == "--cache-fp4-wt") { cfg.cache_fp4_wt = true; }
     if args.iter().any(|a| a == "--auto-vram") { cfg.auto_vram = true; }
     if args.iter().any(|a| a == "--engram") { cfg.engram = true; }
+    if args.iter().any(|a| a == "--no-engram") { cfg.engram = false; }
     if let Some(pos) = args.iter().rposition(|a| a == "--engram-device") {
         cfg.engram = true;
         cfg.engram_device = match args[pos + 1].to_lowercase().as_str() {
