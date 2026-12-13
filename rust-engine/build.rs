@@ -54,12 +54,16 @@ fn find_msvc_tool(name: &str) -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=kernels/muon_cuda.cu");
+    println!("cargo:rerun-if-env-changed=PT_CUDA_ARCH");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    let arch = env::var("PT_CUDA_ARCH").unwrap_or_else(|_| {
+    // Default x86_64 build emits a multi-arch fatbin covering Ampere (sm_80/86 BF16),
+    // Ada (sm_89 FP8), Hopper (sm_90 FP8), and Blackwell (sm_120 FP8 + PTX forward-compat).
+    // Override with e.g. PT_CUDA_ARCH=sm_120 (or comma-separated sm_89,sm_120) for faster local rebuilds.
+    let arch_spec = env::var("PT_CUDA_ARCH").unwrap_or_else(|_| {
         if cfg!(target_arch = "aarch64") {
             "sm_121".to_string()
         } else {
-            "sm_120".to_string()
+            "sm_80,sm_86,sm_89,sm_90,sm_120".to_string()
         }
     });
 
@@ -75,16 +79,18 @@ fn main() {
     let lib = out_dir.join(if cfg!(windows) { "muon_cuda.lib" } else { "libmuon_cuda.a" });
 
     let mut cmd = Command::new(&nvcc);
-    cmd.args([
-        "-O3",
-        "--use_fast_math",
-        "-std=c++17",
-        &format!("-arch={arch}"),
-        "-c",
-        "kernels/muon_cuda.cu",
-        "-o",
-    ])
-    .arg(&obj);
+    cmd.args(["-O3", "--use_fast_math", "-std=c++17"]);
+    let archs: Vec<&str> = arch_spec.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    for (idx, a) in archs.iter().enumerate() {
+        let num = a.strip_prefix("sm_").unwrap_or(a);
+        let is_last = idx + 1 == archs.len();
+        if is_last {
+            cmd.arg("-gencode").arg(format!("arch=compute_{num},code=[sm_{num},compute_{num}]"));
+        } else {
+            cmd.arg("-gencode").arg(format!("arch=compute_{num},code=sm_{num}"));
+        }
+    }
+    cmd.args(["-c", "kernels/muon_cuda.cu", "-o"]).arg(&obj);
 
     if cfg!(windows) {
         if let Some(cl) = find_msvc_tool("cl.exe") {
