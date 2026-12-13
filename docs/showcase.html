@@ -385,16 +385,16 @@
   <!-- Section 2: Fair Head-to-Head Table -->
   <section>
     <div class="sec-head">
-      <h2>Matched head-to-head comparison</h2>
+      <h2>Matched head-to-head comparison (135M active · 12L, D=768)</h2>
     </div>
     <p class="sec-note">
-      Exact 40.0M-token window, 85M active 2D matrix parameters across all engines. nanochat additionally carries 151M lookup Value Embedding parameters (286M total) and a 14.3s torch.compile startup; Yunagi has zero Value Embeddings and zero compile wait.
+      12-layer, D=768 dense Transformer (135M active params; 85M 2D matrix params + 50M embed/head, V=32,768, T=512, 32K batch) trained for an exact 40.0M-token FineWeb-Edu window. nanochat d12 additionally carries 151M lookup Value Embedding parameters (286M total) and a 14.3s torch.compile startup; Yunagi has zero Value Embeddings and zero compile wait.
     </p>
     <table>
       <thead>
         <tr>
           <th>Engine</th>
-          <th class="num">Total (2D)</th>
+          <th class="num">Params (2D)</th>
           <th class="num">2D B/p</th>
           <th class="num">Static / peak</th>
           <th class="num">Tok/s</th>
@@ -551,8 +551,12 @@
         <dd>Adapts modern Muon &amp; Transformer techniques pioneered in <code>karpathy/nanochat</code> (Polar Express, MuonEq, NorMuon, Cautious WD, <code>smear_gate</code>, <code>resid/x0/backout</code> lambdas, ReLU&sup2; MLP, softcap, FP8 <code>E5M2</code> backward), replacing 1.2 GiB Value Embedding tables with ~18 KB per-head input-dependent <code>v_gate</code> and attention <code>o_gate</code> (algebraic recovery, zero extra activation memory) plus symmetric U-Net skips.</dd>
       </div>
       <div class="spec-row">
+        <dt>Blackwell NVFP4 MoE experts<span class="saving">sm_120 · 1.59&times; fwd · &minus;0.36 PPL</span></dt>
+        <dd>Optional <code>--nvfp4-experts</code> runs routed MoE expert forward and <code>dX</code> GEMMs on native <code>CUDA_R_4F_E2M1</code> Tensor Cores with <code>128&times;4</code> swizzled <code>VEC16_UE4M3</code> micro-scales, 2D <code>16&times;16</code> weight quantization from <code>2.02 B/p</code> FP8-SR master weights, stochastic rounding on <code>dY</code>, and <code>FP8 E5M2&times;E4M3</code> <code>dW</code> (reaching <code>570&ndash;1,046 TFLOPS</code> raw, <code>1.59&times;</code> faster expert forward on <code>10.2B-A1.15B</code> coarse MoE, and <code>50.67</code> vs <code>51.03</code> Val PPL on <code>40.0M</code> FineWeb-Edu <code>moe-518m</code>).</dd>
+      </div>
+      <div class="spec-row">
         <dt>Pure Rust + multi-arch CUDA<span class="saving">sm_80&ndash;sm_120 · zero compile</span></dt>
-        <dd>Single native fatbin supporting Ampere (<code>sm_80/86</code> BF16), Ada (<code>sm_89</code> FP8), Hopper (<code>sm_90</code> FP8), and Blackwell (<code>sm_120</code> FP8 + PTX forward-compat), with PTX <code>mma.sync</code> FlashAttention-2, 8-stream concurrent <code>cublasLt</code> FP8 MoE dispatch, and O(1)-memory Chunked Linear-CE.</dd>
+        <dd>Single native fatbin supporting Ampere (<code>sm_80/86</code> BF16), Ada (<code>sm_89</code> FP8), Hopper (<code>sm_90</code> FP8), and Blackwell (<code>sm_120</code> FP8 + NVFP4 experts + PTX forward-compat), with PTX <code>mma.sync</code> FlashAttention-2, 8-stream concurrent <code>cublasLt</code> MoE dispatch, and O(1)-memory Chunked Linear-CE.</dd>
       </div>
     </dl>
   </section>

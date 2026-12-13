@@ -21,6 +21,7 @@ impl Bf16 {
 extern "C" {
     pub fn tm_init(fp8_scratch_mb: i32) -> i32;
     pub fn tm_has_fp8_tc() -> i32;
+    pub fn tm_has_fp4_tc() -> i32;
     pub fn tm_sm_version() -> i32;
     pub fn tm_malloc(bytes: usize) -> *mut c_void;
     pub fn tm_free(p: *mut c_void);
@@ -266,4 +267,31 @@ extern "C" {
         topk_idx: *const i32, raw_scores: *const f32, topk_gates: *const f32, d_topk_gates: *const f32,
         d_logits_bf16: *mut Bf16, n_tok: i32, e: i32, k: i32,
     );
+
+    pub fn tm_nvfp4_sf_bytes(rows: i32, cols: i32) -> usize;
+    pub fn tm_quant_fp8_to_nvfp4_experts(
+        w_fp8_u8: *const u8,
+        dst_w: *mut u8, dst_sf: *mut u8,
+        dst_wt: *mut u8, dst_sft: *mut u8,
+        e: i32, rows: i32, cols: i32,
+    );
+    pub fn tm_moe_nvfp4_fwd_group(
+        e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
+        x_bf16: *const Bf16,
+        w_fp8_u8: *const u8,
+        w_fp4_cache: *const u8, sf_w_cache: *const u8,
+        w_scales: *const f32,
+        y_bf16: *mut Bf16,
+    ) -> i32;
+    pub fn tm_moe_nvfp4_bwd_group(
+        e: i32, pad_offs_host: *const i32, n_out: i32, k_in: i32,
+        dy_bf16: *const Bf16, x_bf16: *const Bf16,
+        w_fp8_u8: *const u8,
+        wt_fp4_cache: *const u8, sf_wt_cache: *const u8,
+        w_scales: *const f32,
+        dx_bf16: *mut Bf16,
+        m_q_all: *mut i8, m_s_all: *mut Bf16,
+        beta_m: f32, is_first: i32, use_sr: i32, seed_base: u32,
+    ) -> i32;
+    pub fn tm_nvfp4_self_test() -> i32;
 }

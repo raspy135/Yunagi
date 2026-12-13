@@ -2,9 +2,9 @@
 
 **An experimental, memory-efficient LLM pretraining engine for consumer GPUs.**
 
-Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine with zero Python/PyTorch runtime dependencies and zero `torch.compile` startup overhead. It is built around **Zero-`G` blockwise `int8` Muon** (`3.02 B/p` dense BF16, `2.02 B/p` native FP8-SR MoE experts), unbiased Philox stochastic rounding, PTX `mma.sync` FlashAttention-2, and a zero-byte-overhead Transformer architecture combining techniques adapted from [`karpathy/nanochat`](https://github.com/karpathy/nanochat) and `modded-nanogpt`.
+Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine with zero Python/PyTorch runtime dependencies and zero `torch.compile` startup overhead. It is built around **Zero-`G` blockwise `int8` Muon** (`3.02 B/p` dense BF16, `2.02 B/p` native FP8-SR MoE experts), **Blackwell `sm_120` NVFP4 MoE experts** (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`), unbiased Philox stochastic rounding, PTX `mma.sync` FlashAttention-2, and a zero-byte-overhead Transformer architecture combining techniques adapted from [`karpathy/nanochat`](https://github.com/karpathy/nanochat) and `modded-nanogpt`.
 
-> **Status:** Research / experimental. Core kernels are verified by 8 built-in CUDA self-tests (`yunagi --self-test`), and 40M-token FineWeb-Edu + 1.0B-token endurance + 10.2B-MoE VRAM benchmarks are hardware-measured below. Large-horizon (`200M+` tokens) and multi-billion-parameter convergence scaling are still under active investigation.
+> **Status:** Research / experimental. Core kernels are verified by 9 built-in CUDA self-tests (`yunagi --self-test`), and 40M-token FineWeb-Edu (dense + NVFP4 MoE), 1.0B-token endurance, and 10.2B-MoE VRAM benchmarks are hardware-measured below. Large-horizon (`200M+` tokens) and multi-billion-parameter convergence scaling are still under active investigation.
 
 ---
 
@@ -34,7 +34,21 @@ Live hardware measurement on **`10.21B-A1.15B` MoE** (`24L, D=2048, E=64 top-4 +
 | **32 GB** (RTX 5090) | ~1.8B | ~4.6B | ~9.2B dense | ~14B-A1.5B MoE |
 | **96 GB** (RTX PRO 6000) | ~5.5B | ~14B | ~28B dense | ~42B-A4B MoE |
 
-### 3. Long-Run Stochastic-Rounding Endurance
+### 3. Blackwell NVFP4 MoE Experts (`sm_120`, Experts-Only)
+
+On Blackwell (`sm_100` / `sm_120`, CUDA 12.8+), `--nvfp4-experts` runs routed MoE expert forward and `dX` GEMMs on native `CUDA_R_4F_E2M1` Tensor Cores (`128×4` swizzled `VEC16_UE4M3` block-16 scaling, 2D `16×16` weight quantization from `2.02 B/p` FP8-SR master weights, unbiased stochastic rounding on `dY`, and `FP8 E5M2×E4M3` `dW`), while keeping attention, shared FFN, router, embeddings, and `lm_head` in FP8/BF16:
+
+| Benchmark (RTX PRO 6000 Blackwell) | FP8 Experts | **NVFP4 Experts** | Delta |
+|---|---:|---:|---:|
+| **`moe-518m` (`135M` active) — 40.0M FineWeb-Edu Val PPL** | `51.03` | **`50.67`** | **`−0.36 PPL` better** *(lower at all 15 checkpoints)* |
+| **`moe-518m` Live Peak VRAM** | `7.95 GiB` | **`7.55 GiB`** | **`−400 MiB`** *(no `z_in_fp8`/`h_fp8` act buffers)* |
+| **`moe-10b-coarse` (`10.2B-A1.15B`, `E=32 k=2 d_exp=3072 ReLU²`) Expert Fwd** | `3.49 ms/L` | **`2.19 ms/L`** | **`1.59×` faster** |
+| **`moe-10b-coarse` Full `fwd+bwd` (`32K` tok, `grad-ckpt`, cached)** | `1,535.9 ms` | **`1,433.6 ms`** | **`+7.1%` end-to-end** (`~21.7K` tok/s @ 262K batch) |
+| **Raw `cublasLt` GEMM (`M=1024, N=3072, K=2048` / `4096×2048×2048`)** | `314 / 670 TF` | **`570 / 1,046 TF`** | **`1.82×` / `1.56×`** |
+
+*Note: NVFP4 Tensor Cores shine on wider coarse experts (`d_exp >= 2048`); on tiny narrow experts (`moe-518m`, `d_exp=512`), `FP8` and `NVFP4` run at similar speed while NVFP4 still improves PPL via finer block-16 scaling + `E5M2` `dW`.*
+
+### 4. Long-Run Stochastic-Rounding Endurance
 - **1.00B-token math reasoner (`0.15B`):** `30,518` continuous steps in `3.2 hrs` (`6.2 GiB` peak VRAM) with zero `BF16-SR` / `int8` momentum drift (`14.09 → 10.56` Val PPL, `12.0%` zero-shot greedy exact-match on held-out GSM8K).
 - **400M-token FineWeb-Edu (`135M`):** `12,207` continuous steps to `31.01` Val PPL.
 
@@ -57,7 +71,8 @@ An interactive offline HTML report of all charts and tables is included at [docs
 By default, `rust-engine/build.rs` emits a multi-arch fatbin (`sm_80, sm_86, sm_89, sm_90, sm_120` + `compute_120` PTX):
 
 - **Ampere (`sm_80` / `sm_86` — A100, RTX 3090):** Full BF16 Zero-`G` (`3.02 B/p`) + PTX FlashAttention-2. `tm_init()` detects `< sm_89` once and short-circuits FP8 paths cleanly to native BF16 Tensor Cores (zero software-FP8 fallback overhead).
-- **Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120` — RTX 4060 Ti, 4090, H100, 5070 Ti, 5090, PRO 6000):** Full native FP8 Tensor Cores (`E4M3` fwd / `E5M2` bwd) + `2.02 B/p` native FP8-SR MoE experts.
+- **Ada / Hopper (`sm_89` / `sm_90` — RTX 4060 Ti, 4090, H100):** Full native FP8 Tensor Cores (`E4M3` fwd / `E5M2` bwd) + `2.02 B/p` native FP8-SR MoE experts.
+- **Blackwell (`sm_100` / `sm_120` — RTX 5070 Ti, 5090, PRO 6000, B200; CUDA 12.8+):** Everything above **plus** native **NVFP4 MoE experts** (`--nvfp4-experts`, `CUDA_R_4F_E2M1` + `VEC16_UE4M3`, 2D `16×16` weight scaling + `FP8 E5M2` `dW`).
 
 ---
 
@@ -95,7 +110,7 @@ PT_CUDA_ARCH=sm_120 cargo build --release --bin yunagi
 
 ## Usage
 
-### 1. Verify CUDA Kernels (`8/8` Self-Tests)
+### 1. Verify CUDA Kernels (`9/9` Self-Tests)
 ```bash
 yunagi --self-test
 ```
@@ -105,11 +120,11 @@ yunagi --self-test
 # 135M Dense FP8 (SOTA v4)
 yunagi --preset 135m --fp8-gemm --sota --synth --steps 5
 
-# 10.2B-A1.15B Native FP8-SR MoE (fits 24-32 GB GPU)
-yunagi --preset moe-10b --fp8-gemm --fp8-experts --grad-ckpt --dion-div 4 --synth --steps 4
+# 10.2B-A1.15B Coarse ReLU^2 MoE with Blackwell NVFP4 Experts (fits 24-32 GB GPU)
+yunagi --preset moe-10b-coarse --nvfp4-experts --grad-ckpt --dion-div 4 --synth --steps 4
 
-# Auto-maximize speed for large-VRAM GPUs (e.g. 96 GB PRO 6000)
-yunagi --preset moe-10b --fp8-gemm --fp8-experts --dion-div 4 --auto-vram --synth --steps 4
+# 3.6B-A423M ReLU^2 MoE with NVFP4 Experts (RTX 5090 / PRO 6000 --auto-vram)
+yunagi --preset moe-4b --nvfp4-experts --auto-vram --dion-div 4 --synth --steps 4
 ```
 
 ### 3. Train on Tokenized `uint16` Binary Shards
@@ -123,16 +138,17 @@ yunagi --preset 135m --fp8-gemm --sota \
 ### Key CLI Flags
 | Flag | Description |
 |---|---|
-| `--preset <name>` | `135m`, `1b`, `2b`, `moe-518m`, `moe-10b`, `moe-20b`, `moe-40b` |
+| `--preset <name>` | `135m`, `1b`, `2b`, `moe-518m`, `moe-4b`, `moe-10b`, `moe-10b-coarse`, `moe-15b`, `moe-15b-coarse`, `moe-20b`, `moe-40b` |
 | `--sota` | SOTA v4 recipe (Polar Express + MuonEq + NorMuon + Cautious WD + WSD + `v_gate` + `o_gate` + U-Net + `smear_gate` + `ReLU²` + `γ=0.75`) |
 | `--fp8-gemm` / `--no-fp8-gemm` | Dynamic FP8 `E4M3` fwd / paired `E5M2` bwd GEMMs (`sm_89+`; auto-disables cleanly on `sm_80/86`) |
 | `--fp8-experts` / `--no-fp8-experts` | Native `2.02 B/p` FP8-SR MoE experts (`sm_89+` required) |
+| `--nvfp4-experts` / `--cache-fp4-wt` | Blackwell `sm_100+/120` NVFP4 (`E2M1` + `VEC16_UE4M3`) MoE experts (keeps `2.02 B/p` FP8-SR master weights; optional `+1.125 B/p` cached `W_fp4`+`W_fp4^T`) |
 | `--dion-div <k>` | Expert-only Dion orthogonalization divisor (e.g., `2` or `4` for faster large-MoE optimizer steps) |
 | `--grad-ckpt` / `--no-grad-ckpt` / `--ckpt-layers <K>` | Full, disabled, or selective first-`K` layer activation checkpointing |
-| `--cache-fp8-wt` / `--auto-vram` | Cache transposed `W_fp8^T` or auto-tune checkpointing + caching to available VRAM |
+| `--cache-fp8-wt` / `--auto-vram` | Cache transposed `W_fp8^T` (or `W_fp4`+`W_fp4^T`) or auto-tune checkpointing + caching to available VRAM |
 | `--mb <n>` / `--grad-accum <n>` | Microbatch size and gradient accumulation steps |
-| `--muon-lr-scale <f>` / `--muon-wd <f>` / `--init-gamma <f>` | Optimizer LR/WD scaling and matrix-only `γ`-init override |
-| `--no-ogate` / `--no-unet` / `--no-relu2` | Ablation switches for individual SOTA v4 components |
+| `--muon-lr-scale <f>` / `--muon-wd <f>` / `--init-gamma <f>` / `--bias-gamma <f>` | Optimizer LR/WD, matrix-only `γ`-init, and MoE router bias balance overrides |
+| `--relu2` / `--no-relu2` / `--no-ogate` / `--no-unet` | Architecture and ablation switches (`--relu2` works for both dense and MoE experts) |
 
 ---
 
@@ -143,6 +159,7 @@ Yunagi stands directly on open research and code from the community — with spe
 - **[`karpathy/nanochat`](https://github.com/karpathy/nanochat)** (Andrej Karpathy and contributors): Many of Yunagi's optimizer and architectural gains (Polar Express orthogonalization, MuonEq row equilibration, NorMuon factored variance, Cautious weight decay, `smear_gate`, `resid`/`x0`/`backout` lambdas, `ReLU²` MLP, logit softcap, WSD + momentum schedule, and FP8 `E5M2` backward scaling) were studied from and adapted from `nanochat`.
 - **[`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt)** (Keller Jordan et al.): Muon optimizer, symmetric U-Net skip connections, and ResFormer value residuals.
 - **DeepSeek-V3**: Aux-loss-free MoE router bias load balancing.
+- **NVIDIA NVFP4 Pretraining**: 2D `16×16` weight scaling, 1D block-16 `UE4M3` micro-scaling, and stochastic gradient rounding design for Blackwell `sm_120` experts.
 - **Gated Attention** (NeurIPS 2025) & **FlashAttention-2** (Tri Dao): Per-head attention output gating and tiled online-softmax attention.
 
 ---
