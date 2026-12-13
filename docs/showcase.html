@@ -367,7 +367,7 @@
       </div>
     </div>
     <p class="sec-note">
-      Default <strong>SOTA v4 + 64M DRAM Engram</strong> reaches 50.54 PPL in 35.8M tokens (10.5% fewer than nanochat) and finishes at <strong>48.68 PPL</strong> in 0.72 GiB static VRAM (+0.26 GiB Host RAM). Adding <strong>Looped Core (18 eff L) + MTP</strong> pushes the same 135M inference backbone down to <strong>48.27 PPL</strong>.
+      <strong>SOTA v4 + 64M DRAM Engram</strong> reaches 50.54 PPL in 35.8M tokens (10.5% fewer than nanochat) and finishes at <strong>48.68 PPL</strong> in 0.72 GiB static VRAM (+0.26 GiB Host RAM). Adding <strong>Looped Core (18 eff L) + MTP</strong> pushes the same 135M inference backbone down to <strong>48.27 PPL</strong>.
     </p>
 
     <div class="field">
@@ -437,7 +437,7 @@
           <td class="num">79.9s &middot; 14.9M</td>
         </tr>
         <tr>
-          <td>Yunagi SOTA v4 + 64M Engram <span class="subtext">default Time-to-PPL</span></td>
+          <td>Yunagi SOTA v4 + 64M Engram <span class="subtext">optional --engram</span></td>
           <td class="num em-ink">200M (136M)</td>
           <td class="num em-load">3.02</td>
           <td class="num em-load">0.72 / ~1.73 GiB <span class="subtext">(+0.26G RAM)</span></td>
@@ -494,7 +494,7 @@
           <td class="num subtext">&mdash;</td>
         </tr>
         <tr>
-          <td>+ 64M DRAM Engram <span class="subtext">default in configs/*.conf</span></td>
+          <td>+ 64M DRAM Engram <span class="subtext">optional --engram</span></td>
           <td class="num">200.1M (136M act)</td>
           <td class="num">181.7k</td>
           <td class="num">185.3s</td>
@@ -624,7 +624,7 @@
   <!-- Section 5: Live Hardware Footprint & Single-GPU Capacity -->
   <section>
     <div class="sec-head">
-      <h2>Single-GPU capacity without CPU offloading (SOTA v4 + VRAM Engram)</h2>
+      <h2>Single-GPU capacity without CPU offloading</h2>
       <div class="controls" id="gpuControls">
         <button data-gb="16">16 GB &middot; 5060 Ti / 5080</button>
         <button data-gb="24">24 GB &middot; 4090</button>
@@ -633,7 +633,7 @@
       </div>
     </div>
     <p class="sec-note">
-      Live memory measurements for a 10.21B-A1.15B MoE (T=1024, Chunked Linear-CE, activation checkpointing). Select a GPU ceiling to compare against stock and 8-bit AdamW. Table below reflects SOTA v4 + on-GPU VRAM Engram (4.13 B/p), with default Host-DRAM Engram capacities in parentheses.
+      Live memory measurements for a 10.21B-A1.15B MoE (T=1024, Chunked Linear-CE, activation checkpointing). Select a GPU ceiling to compare against stock and 8-bit AdamW.
     </p>
 
     <div class="bar-list" id="vramBars"></div>
@@ -645,8 +645,8 @@
           <th>Single GPU</th>
           <th class="num">Stock AdamW (16 B/p)</th>
           <th class="num">8-bit AdamW (6 B/p)</th>
-          <th class="num">Yunagi Dense (3.02 B/p + Engram)</th>
-          <th class="num">Yunagi FP8-SR MoE (2.02 B/p + Engram)</th>
+          <th class="num">Yunagi Dense (3.02 B/p)</th>
+          <th class="num">Yunagi FP8-SR MoE (2.02 B/p)</th>
         </tr>
       </thead>
       <tbody>
@@ -654,29 +654,29 @@
           <td>16 GB <span class="subtext">RTX 4060 Ti / 5060 Ti / 5070 Ti / 5080</span></td>
           <td class="num">~0.8B</td>
           <td class="num">~2.0B</td>
-          <td class="num em-ink">~3.0B + 512M <span class="subtext">(~3.7B DRAM)</span></td>
-          <td class="num em-load">~5.5B-A0.6B + 512M <span class="subtext">(~6.5B DRAM)</span></td>
+          <td class="num em-ink">~4.2B dense</td>
+          <td class="num em-load">~6.5B-A0.7B MoE</td>
         </tr>
         <tr>
           <td>24 GB <span class="subtext">RTX 4090 &middot; 3090 (BF16)</span></td>
           <td class="num">~1.3B</td>
           <td class="num">~3.3B</td>
-          <td class="num em-ink">~6.0B + 512M <span class="subtext">(~6.6B DRAM)</span></td>
-          <td class="num em-load">~8.5B-A1B + 1B <span class="subtext">(10.2B + 2B DRAM)</span></td>
+          <td class="num em-ink">~6.8B dense</td>
+          <td class="num em-load">10.2B-A1.15B (4090+ &middot; 23.6 GiB)</td>
         </tr>
         <tr>
           <td>32 GB <span class="subtext">RTX 5090</span></td>
           <td class="num">~1.8B</td>
           <td class="num">~4.6B</td>
-          <td class="num em-ink">~8.0B + 1B <span class="subtext">(~9.0B DRAM)</span></td>
-          <td class="num em-load">~12B-A1.2B + 1B <span class="subtext">(15B + 4B DRAM)</span></td>
+          <td class="num em-ink">~9.2B dense</td>
+          <td class="num em-load">~14B-A1.5B MoE</td>
         </tr>
         <tr>
           <td>96 GB <span class="subtext">RTX PRO 6000</span></td>
           <td class="num">~5.5B</td>
           <td class="num">~14B</td>
-          <td class="num em-ink">~25B + 3B <span class="subtext">(~28B DRAM)</span></td>
-          <td class="num em-load">~38B-A3.5B + 4B <span class="subtext">(~42B DRAM)</span></td>
+          <td class="num em-ink">~28B dense</td>
+          <td class="num em-load">~42B-A4B MoE</td>
         </tr>
       </tbody>
     </table>
@@ -936,12 +936,12 @@ function drawBars() {
     host.appendChild(row);
   }
   document.getElementById("gpuNote").textContent = selGpu === 16
-    ? "At 16 GB (RTX 4060 Ti / 5060 Ti 16GB / 5070 Ti / 5080), 10.2B MoE overflows, while Yunagi fits up to ~3.7B dense or ~6.5B-A0.7B MoE (+2B DRAM Engram), or ~5.5B-A0.6B + 512M VRAM Engram."
+    ? "At 16 GB (RTX 4060 Ti / 5060 Ti 16GB / 5070 Ti / 5080), 10.2B MoE overflows, while Yunagi fits up to ~4.2B dense or ~6.5B-A0.7B MoE without CPU offloading."
     : selGpu === 24
-    ? "At 24 GB (RTX 4090), only Yunagi FP8-SR MoE (23.6 GiB) fits a 10.21B-A1.15B model in VRAM (+2B DRAM Engram); fair 8-bit AdamW exceeds capacity by 35 GiB."
+    ? "At 24 GB (RTX 4090), only Yunagi FP8-SR MoE (23.6 GiB) fits a 10.21B-A1.15B model in VRAM; fair 8-bit AdamW exceeds capacity by 35 GiB."
     : selGpu === 32
-    ? "At 32 GB (RTX 5090), both Yunagi FP8-SR (23.6 GiB, leaving 8.4 GiB free) and BF16 Zero-G (30.3 GiB) fit without CPU offloading — and 15B-A1B + 4B DRAM Engram (19.05B total) fits at 29.3 GiB static."
-    : "At 96 GB (RTX PRO 6000), Yunagi FP8-SR uses 24.6% of memory (scaling up to ~38B + 4B VRAM Engram or ~42B MoE); stock FP32 AdamW still overflows by 58 GiB.";
+    ? "At 32 GB (RTX 5090), both Yunagi FP8-SR (23.6 GiB, leaving 8.4 GiB free) and BF16 Zero-G (30.3 GiB) fit without CPU offloading — and optional 15B-A1B + 4B DRAM Engram (19.05B total) fits at 29.3 GiB static."
+    : "At 96 GB (RTX PRO 6000), Yunagi FP8-SR uses 24.6% of memory (scaling up to ~42B-A4B MoE); stock FP32 AdamW still overflows by 58 GiB.";
 }
 document.querySelectorAll("#gpuControls button").forEach(btn => {
   btn.onclick = () => {
