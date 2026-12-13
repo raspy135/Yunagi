@@ -4,7 +4,7 @@
 
 Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine with zero Python/PyTorch runtime dependencies and zero `torch.compile` startup overhead. It is built around **Zero-`G` blockwise `int8` Muon** (`3.02 B/p` dense BF16, `2.02 B/p` native FP8-SR MoE experts), **Blackwell `sm_120` NVFP4 MoE experts** (`CUDA_R_4F_E2M1` + `VEC16_UE4M3`), **Qwen4 / DeepSeek-style Engram conditional memory** (configurable **Host DRAM** or **GPU VRAM**, `4.13 B/p` BF16-SR Row-Adam), unbiased Philox stochastic rounding, PTX `mma.sync` FlashAttention-2, and a zero-byte-overhead Transformer architecture combining techniques adapted from [`karpathy/nanochat`](https://github.com/karpathy/nanochat) and `modded-nanogpt`.
 
-> **Status:** Research / experimental. Core kernels are verified by 13 built-in CUDA self-tests (`yunagi --self-test`), including SFT masked Cross-Entropy and zero-tax full-state `TSK2` resume. 40M-token FineWeb-Edu (dense, DRAM Engram, NVFP4 MoE), 1.0B–1.2B-token endurance, and 10.2B–19.0B MoE+Engram VRAM benchmarks are hardware-measured below. Large-horizon multi-billion-parameter convergence scaling is still under active investigation.
+> **Status:** Research / experimental. Core kernels are verified by 18 built-in CUDA self-tests (`yunagi --self-test`), including SFT masked Cross-Entropy, zero-tax full-state `TSK2` resume, and all 5 frontier architecture extensions. 40M-token FineWeb-Edu (dense, DRAM Engram, NVFP4 MoE, frontier ablations), 1.0B–1.2B-token endurance, and 10.2B–19.0B MoE+Engram VRAM benchmarks are hardware-measured below. Large-horizon multi-billion-parameter convergence scaling is still under active investigation.
 
 ---
 
@@ -32,7 +32,7 @@ Live hardware measurement on **`10.21B-A1.15B` MoE** (`24L, D=2048, E=64 top-4 +
 
 | Single GPU | Stock AdamW (`16 B/p`) | 8-bit AdamW (`6 B/p`) | Yunagi Dense (`3.02 B/p`) | Yunagi FP8-SR MoE (`2.02 B/p`, `sm_89+`) |
 |---|---|---|---|---|
-| **16 GB** (4060 Ti / 5070 Ti) | ~0.8B | ~2.0B | ~4.2B dense | ~6.5B-A0.7B MoE |
+| **16 GB** (RTX 4060 Ti / 5060 Ti / 5070 Ti / 5080) | ~0.8B | ~2.0B | ~4.2B dense | ~6.5B-A0.7B MoE |
 | **24 GB** (RTX 4090 · 3090 BF16) | ~1.3B | ~3.3B | ~6.8B dense | **10.2B-A1.15B** (`23.6 GiB` live, 4090+) |
 | **32 GB** (RTX 5090) | ~1.8B | ~4.6B | ~9.2B dense | ~14B-A1.5B MoE |
 | **96 GB** (RTX PRO 6000) | ~5.5B | ~14B | ~28B dense | ~42B-A4B MoE |
@@ -84,7 +84,7 @@ By default, `rust-engine/build.rs` emits a multi-arch fatbin (`sm_80, sm_86, sm_
 
 - **Ampere (`sm_80` / `sm_86` — A100, RTX 3090):** Full BF16 Zero-`G` (`3.02 B/p`) + PTX FlashAttention-2. `tm_init()` detects `< sm_89` once and short-circuits FP8 paths cleanly to native BF16 Tensor Cores (zero software-FP8 fallback overhead).
 - **Ada / Hopper (`sm_89` / `sm_90` — RTX 4060 Ti, 4090, H100):** Full native FP8 Tensor Cores (`E4M3` fwd / `E5M2` bwd) + `2.02 B/p` native FP8-SR MoE experts.
-- **Blackwell (`sm_100` / `sm_120` — RTX 5070 Ti, 5090, PRO 6000, B200; CUDA 12.8+):** Everything above **plus** native **NVFP4 MoE experts** (`--nvfp4-experts`, `CUDA_R_4F_E2M1` + `VEC16_UE4M3`, 2D `16×16` weight scaling + `FP8 E5M2` `dW`).
+- **Blackwell (`sm_100` / `sm_120` — RTX 5060 Ti 16 GB, 5070 Ti, 5080, 5090, PRO 6000, B200; CUDA 12.8+):** Everything above **plus** native **NVFP4 MoE experts** (`--nvfp4-experts`, `CUDA_R_4F_E2M1` + `VEC16_UE4M3`, 2D `16×16` weight scaling + `FP8 E5M2` `dW`).
 
 ---
 
@@ -122,7 +122,7 @@ PT_CUDA_ARCH=sm_120 cargo build --release --bin yunagi
 
 ## Usage
 
-### 1. Verify CUDA Kernels (`13/13` Self-Tests)
+### 1. Verify CUDA Kernels (`18/18` Self-Tests)
 ```bash
 yunagi --self-test
 ```
