@@ -184,26 +184,31 @@ yunagi --config configs/moe-10b-coarse.conf --nvfp4-experts --synth --steps 4
 yunagi --config configs/moe-15b-coarse.conf --nvfp4-experts --synth --steps 4
 ```
 
-### 4. Pretraining, Zero-Tax Resume & Native SFT
+### 4. Pretraining, Zero-Tax Resume, Native SFT & HuggingFace Export
 Prepare FineWeb-Edu shards (optional Python helper in [scripts/prep_fineweb.py](scripts/prep_fineweb.py)) or supply any flat little-endian `uint16` token file (`vocab=32768`):
 ```bash
 # Pretrain with SOTA v4 + Engram (defaults in dense-135m.conf) & atomic zero-tax snapshots (TSK2 v2)
 yunagi --config configs/dense-135m.conf \
   --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
   --save-resume checkpoints/run.tsk2 --ckpt-every 2000 --keep-last 3 \
-  --log logs/run.jsonl
+  --save-ckpt checkpoints/base.bin --log logs/run.jsonl
 
 # Resume seamlessly with zero tax (exact step, RNG, optimizer & Engram state)
 # Tip: create a 'PAUSE' file in the working directory to snapshot cleanly and exit on demand.
 yunagi --config configs/dense-135m.conf \
   --steps 18311 --train data/fw_train_1b.bin --val data/fw_val_4m.bin \
-  --resume checkpoints/run.tsk2 --save-resume checkpoints/run.tsk2 --log logs/run.jsonl
+  --resume checkpoints/run.tsk2 --save-resume checkpoints/run.tsk2 \
+  --save-ckpt checkpoints/base.bin --log logs/run.jsonl
 
 # Native assistant-only loss-masked SFT (auto-loads train.bin.mask, zero extra VRAM)
 yunagi --config configs/dense-135m-engram150m.conf --sft \
   --steps 130 --mb 16 --grad-accum 1 \
   --load-init checkpoints/base.bin --save-ckpt checkpoints/chat.bin \
   --train data/everyday_chat/train.bin --val data/everyday_chat/val.bin
+
+# Export trained checkpoint (TSKI .bin or TSK2 .tsk2) to HuggingFace safetensors (BF16 or FP8)
+python scripts/export_hf.py --config configs/dense-135m-engram150m.conf \
+  --ckpt checkpoints/chat.bin --out exports/my-yunagi-fp8 --dtype fp8
 ```
 
 ### Frontier Architecture Extensions (`.conf` Keys)
