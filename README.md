@@ -122,6 +122,33 @@ PT_CUDA_ARCH=sm_120 cargo build --release --bin yunagi
 
 ---
 
+## End-to-End Training Workflow
+
+```mermaid
+flowchart TD
+    S1["1. Choose Architecture & Model Size\nPick or edit configs/*.conf (Dense 135M-7B, MoE 518M-40B,\nSOTA v4 + Engram, optional GQA/SWA/AttnRes/Loop/MTP)"]
+    S2["2. Prepare Pretraining Data\nFlat little-endian uint16 token shards: train.bin & val.bin\n(vocab = 32768; helper: scripts/prep_fineweb.py)"]
+    S3["3. Run Pretraining\nyunagi --config <conf> --train train.bin --val val.bin\n--save-resume run.tsk2 --save-ckpt base.bin"]
+    S3R["Pause / Crash Recovery (Optional)\nTouch PAUSE or resume anytime via --resume run.tsk2\n(zero-tax exact step, RNG, optimizer & Engram restore)"]
+    S4["4. Prepare SFT Data\nFlat uint16 train.bin + aligned uint8 train.bin.mask\n(1 = assistant target token, 0 = ignored; helper: scripts/prep_sft.py)"]
+    S5["5. Run Native SFT\nyunagi --config <conf> --sft --load-init base.bin\n--train sft/train.bin --val sft/val.bin --save-ckpt chat.bin"]
+    S6["6. Chat or Export\nInteractive chat: scripts/chat_engram.py\nHuggingFace BF16/FP8 (for Transformers/vLLM/GGUF): scripts/export_hf.py"]
+
+    S1 --> S2 --> S3
+    S3 -. "--resume run.tsk2" .-> S3R -.-> S3
+    S3 --> S4 --> S5 --> S6
+```
+
+**Supported Binary Data Formats** *(zero Python dataloader needed during training)*:
+
+| Stage | Files | Exact Binary Format | Helper Script |
+|---|---|---|---|
+| **Pretraining** | `train.bin`, `val.bin` | Flat stream of little-endian `uint16` token IDs (`0..vocab-1`, default `vocab=32768`, no header) | [scripts/prep_fineweb.py](scripts/prep_fineweb.py) |
+| **SFT (`--sft`)** | `train.bin` + `train.bin.mask` *(auto-loaded)* | `train.bin`: flat little-endian `uint16` tokens; `.mask`: 1:1 aligned `uint8` bytes (`1` = train loss on assistant token, `0` = masked as `ignore_index = -100`) | [scripts/prep_sft.py](scripts/prep_sft.py) |
+| **Export (HF / GGUF)** | `base.bin` / `chat.bin` (`TSKI`) or `run.tsk2` (`TSK2`) | Converts Yunagi checkpoints + `.conf` → HuggingFace `safetensors` (`BF16` or `FP8 F8_E4M3`), `config.json`, `modeling_yunagi.py`, and tokenizer | [scripts/export_hf.py](scripts/export_hf.py) |
+
+---
+
 ## Usage
 
 ### 1. Verify CUDA Kernels (`18/18` Self-Tests)
