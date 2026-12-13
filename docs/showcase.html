@@ -101,7 +101,7 @@
     font-style: italic;
     color: var(--muted);
     margin-bottom: 16px;
-    max-width: 760px;
+    max-width: 820px;
   }
 
   /* Quiet hairline controls */
@@ -140,7 +140,7 @@
   .legend {
     display: flex;
     flex-wrap: wrap;
-    gap: 20px;
+    gap: 12px 20px;
     margin-bottom: 12px;
     font-size: 13px;
     color: var(--ink-2);
@@ -177,22 +177,22 @@
   table {
     width: 100%;
     border-collapse: collapse;
-    font-size: 14.5px;
+    font-size: 14px;
   }
   thead th {
     font-variant: small-caps;
     letter-spacing: 0.06em;
     font-weight: 400;
-    font-size: 12.5px;
+    font-size: 12px;
     color: var(--muted);
     text-align: left;
-    padding: 0 10px 10px;
+    padding: 0 9px 10px;
     border-bottom: 1px solid var(--rule-2);
   }
   thead th:first-child { padding-left: 0; }
   thead th:last-child { padding-right: 0; }
   tbody td {
-    padding: 11px 10px;
+    padding: 10px 9px;
     border-bottom: 1px solid var(--rule);
     color: var(--ink-2);
     vertical-align: baseline;
@@ -206,10 +206,11 @@
   .num { text-align: right; }
   .subtext {
     font-style: italic;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--muted);
   }
   .em-load { color: var(--load); }
+  .em-read { color: var(--read); }
   .em-warm { color: var(--warm); }
   .em-miss { color: var(--miss); }
   .em-ink { color: var(--ink); }
@@ -218,7 +219,7 @@
   .bar-list { margin: 14px 0 8px; }
   .bar-item {
     display: grid;
-    grid-template-columns: 235px 1fr 125px;
+    grid-template-columns: 240px 1fr 125px;
     gap: 14px;
     align-items: center;
     padding: 8px 0;
@@ -310,7 +311,7 @@
     opacity: 0;
     transition: opacity 0.15s ease;
     z-index: 40;
-    min-width: 210px;
+    min-width: 220px;
   }
   .tt-title {
     font-variant: small-caps;
@@ -351,11 +352,11 @@
 <div class="wrap">
 
   <header>
-    <h1>Yunagi — <span class="accent">single-GPU pretraining at 2&ndash;3 bytes per parameter</span></h1>
-    <p class="sub">A standalone Rust + CUDA engine (sm_80&ndash;sm_120 fatbin) combining Zero-G int8 Muon and Blackwell NVFP4 MoE experts with optimizer and architecture ideas adapted from karpathy/nanochat</p>
+    <h1>Yunagi &mdash; <span class="accent">single-GPU LLM pretraining at 2&ndash;3 bytes per parameter</span></h1>
+    <p class="sub">Standalone Rust + CUDA engine (sm_80&ndash;sm_120 fatbin, zero PyTorch runtime) with Zero-G int8 Muon, Blackwell NVFP4 MoE experts, Qwen4/DeepSeek Engram (DRAM/VRAM), native SFT, zero-tax TSK2 resume, HF BF16/FP8 export, and 5 configurable frontier architecture extensions (18/18 CUDA self-tests)</p>
   </header>
 
-  <!-- Section 1: Main Log-Log Convergence Chart in the single darker field panel -->
+  <!-- Section 1: Main Log-Log Convergence Chart -->
   <section>
     <div class="sec-head">
       <h2>Log-log convergence on 40.0M FineWeb-Edu tokens</h2>
@@ -366,103 +367,273 @@
       </div>
     </div>
     <p class="sec-note">
-      Yunagi SOTA v4 reaches nanochat's final perplexity (50.54) in 37.2M tokens (7.0% fewer) and finishes 1.13 PPL lower, while holding 0.71 GiB static and ~1.65 GiB peak VRAM. Only the best Yunagi configuration is shown.
+      Default <strong>SOTA v4 + 64M DRAM Engram</strong> reaches 50.54 PPL in 35.8M tokens (10.5% fewer than nanochat) and finishes at <strong>48.68 PPL</strong> in 0.72 GiB static VRAM (+0.26 GiB Host RAM). Adding <strong>Looped Core (18 eff L) + MTP</strong> pushes the same 135M inference backbone down to <strong>48.27 PPL</strong>.
     </p>
 
     <div class="field">
       <div class="legend">
-        <span><i class="swatch" style="background:var(--load)"></i>Yunagi SOTA v4 · FP8, 135M (0.71 GiB static / ~1.65 GiB peak)</span>
-        <span><i class="swatch" style="background:var(--warm)"></i>karpathy/nanochat d12 · FP8, 286M (2.64 GiB static / 10.47 GiB peak)</span>
-        <span><i class="swatch dashed"></i>PyTorch AdamW · BF16 ref, 135M (1.54 GiB static / 6.75 GiB peak)</span>
+        <span><i class="swatch" style="background:var(--read)"></i>Yunagi Looped Core + MTP &middot; 135M infer (0.73 GiB static &rarr; 48.27)</span>
+        <span><i class="swatch" style="background:var(--load)"></i>Yunagi SOTA v4 + 64M DRAM Engram &middot; 136M active (0.72 GiB static &rarr; 48.68)</span>
+        <span><i class="swatch" style="background:var(--warm)"></i>karpathy/nanochat d12 &middot; FP8 + 151M VE, 286M (2.64 / 10.47 GiB &rarr; 50.54)</span>
+        <span><i class="swatch dashed"></i>PyTorch AdamW &middot; BF16 ref, 135M (1.54 / 6.75 GiB &rarr; 87.82)</span>
       </div>
-      <svg id="convChart" viewBox="0 0 880 340"></svg>
+      <svg id="convChart" viewBox="0 0 880 350"></svg>
       <p class="caption" id="convCaption">
         Identical binary FineWeb-Edu shards (T=512, 32,768 tokens/step, RTX PRO 6000). Hover any point for exact checkpoint values.
       </p>
     </div>
   </section>
 
-  <!-- Section 2: Fair Head-to-Head Table -->
+  <!-- Section 2: Matched Head-to-Head Table -->
   <section>
     <div class="sec-head">
-      <h2>Matched head-to-head comparison (135M active · 12L, D=768)</h2>
+      <h2>Matched head-to-head comparison (135M active &middot; 12L, D=768)</h2>
     </div>
     <p class="sec-note">
-      12-layer, D=768 dense Transformer (135M active params; 85M 2D matrix params + 50M embed/head, V=32,768, T=512, 32K batch) trained for an exact 40.0M-token FineWeb-Edu window. nanochat d12 additionally carries 151M lookup Value Embedding parameters (286M total) and a 14.3s torch.compile startup; Yunagi has zero Value Embeddings and zero compile wait.
+      12-layer, D=768 dense Transformer (135M active; 85M 2D matrix params + 50M embed/head, V=32,768, T=512, 32K batch) trained for an exact 40.0M-token FineWeb-Edu window. nanochat d12 carries 151M lookup Value Embeddings (286M total) and a 14.3s torch.compile startup; Yunagi has zero compile wait.
     </p>
     <table>
       <thead>
         <tr>
-          <th>Engine</th>
-          <th class="num">Params (2D)</th>
+          <th>Engine / Configuration</th>
+          <th class="num">Total (Active)</th>
           <th class="num">2D B/p</th>
-          <th class="num">Static / peak</th>
+          <th class="num">Static / Peak VRAM</th>
           <th class="num">Tok/s</th>
-          <th class="num">40m ppl</th>
-          <th class="num">To 50.54 ppl</th>
-          <th class="num">To 87.82 ppl</th>
+          <th class="num">40M PPL</th>
+          <th class="num">To 50.54 PPL</th>
+          <th class="num">To 87.82 PPL</th>
         </tr>
       </thead>
       <tbody>
         <tr>
           <td>PyTorch Fused AdamW <span class="subtext">BF16 reference</span></td>
-          <td class="num">135M (85M)</td>
+          <td class="num">135M (135M)</td>
           <td class="num">16.00</td>
           <td class="num">1.54 / 6.75 GiB</td>
           <td class="num">135.6k</td>
           <td class="num">87.82</td>
           <td class="num subtext">&mdash;</td>
-          <td class="num">295.1s · 40.0M</td>
-        </tr>
-        <tr>
-          <td>Fair 8-bit AdamW <span class="subtext">VRAM reference</span></td>
-          <td class="num">135M (85M)</td>
-          <td class="num">6.00</td>
-          <td class="num">~0.85 / ~5.5 GiB</td>
-          <td class="num subtext">~130k</td>
-          <td class="num">~87.8</td>
-          <td class="num subtext">&mdash;</td>
-          <td class="num subtext">~40.0M</td>
+          <td class="num">295.1s &middot; 40.0M</td>
         </tr>
         <tr>
           <td>karpathy/nanochat d12 <span class="subtext">FP8 + 151M VE</span></td>
-          <td class="num">286M (85M)</td>
+          <td class="num">286M (135M)</td>
           <td class="num">12.00</td>
           <td class="num">2.64 / 10.47 GiB</td>
           <td class="num">204.2k*</td>
           <td class="num em-warm">50.54</td>
-          <td class="num">195.9s* · 40.0M</td>
-          <td class="num">80.3s* · 16.6M</td>
+          <td class="num">195.9s* &middot; 40.0M</td>
+          <td class="num">80.3s* &middot; 16.6M</td>
         </tr>
         <tr>
           <td>Yunagi SOTA v4 <span class="subtext">FP8, zero VE</span></td>
-          <td class="num em-ink">135M (85M)</td>
+          <td class="num em-ink">135M (135M)</td>
           <td class="num em-load">3.02</td>
           <td class="num em-load">0.71 / ~1.65 GiB</td>
           <td class="num em-ink">186.4k</td>
-          <td class="num em-load">49.41</td>
-          <td class="num em-load">200.1s · 37.2M</td>
-          <td class="num em-load">79.9s · 14.9M</td>
+          <td class="num em-ink">49.41</td>
+          <td class="num">200.1s &middot; 37.2M</td>
+          <td class="num">79.9s &middot; 14.9M</td>
+        </tr>
+        <tr>
+          <td>Yunagi SOTA v4 + 64M Engram <span class="subtext">default Time-to-PPL</span></td>
+          <td class="num em-ink">200M (136M)</td>
+          <td class="num em-load">3.02</td>
+          <td class="num em-load">0.72 / ~1.73 GiB <span class="subtext">(+0.26G RAM)</span></td>
+          <td class="num em-load">181.7k</td>
+          <td class="num em-load">48.68</td>
+          <td class="num em-load">197.0s &middot; 35.8M</td>
+          <td class="num em-load">79.5s &middot; 14.8M</td>
+        </tr>
+        <tr>
+          <td>Yunagi Looped Core + MTP <span class="subtext">18 eff L, 135M infer</span></td>
+          <td class="num em-ink">144M (135M inf)</td>
+          <td class="num em-load">3.02</td>
+          <td class="num em-load">0.73 GiB static</td>
+          <td class="num">118.4k</td>
+          <td class="num em-read">48.27</td>
+          <td class="num em-read">299.5s &middot; 35.2M</td>
+          <td class="num">122.4s &middot; 14.6M</td>
         </tr>
       </tbody>
     </table>
     <p class="caption">
-      *nanochat train throughput (204.2k tok/s) and times exclude its 14.3s torch.compile startup (190.3k tok/s wall; 210.2s wall to 50.54; 94.6s wall to 87.82). Yunagi SOTA v4 averages 186.4k tok/s train (182.9k wall incl. 15 evals; 203.7s wall to 50.54; 81.4s wall to 87.82). Running with <code>--no-ogate --no-unet</code> (SOTA v3) runs at 200.9k tok/s and reaches 50.54 in 190.8s train (49.91 final PPL). Scope note: 40M tokens verifies early-to-mid convergence; 200M+ token scaling against nanochat's Value Embeddings remains to be measured.
+      *nanochat train throughput (204.2k tok/s) excludes its 14.3s torch.compile startup (190.3k tok/s wall; 210.2s wall to 50.54). Yunagi SOTA v4 + 64M DRAM Engram reaches 50.54 in 200.6s wall (including evals) and 50.00 PPL in 202.7s train &mdash; the fastest Time-to-PPL &le; 50 across all tested configs.
     </p>
   </section>
 
-  <!-- Section 3: Live Hardware Footprint & Single-GPU Capacity -->
+  <!-- Section 3: Frontier Architecture Extensions A/B -->
   <section>
     <div class="sec-head">
-      <h2>Single-GPU capacity without CPU offloading</h2>
+      <h2>Frontier architecture extensions &mdash; 40.0M FineWeb-Edu A/B</h2>
+    </div>
+    <p class="sec-note">
+      All five extensions (adapted from Qwen3.5/4, Inkling-2, DeepSeek-V3, Kimi, and Gemma 3) are optional <code>.conf</code> keys that compose with <code>grad_ckpt</code>, Engram, MoE, and zero-tax <code>TSK2</code> resume. Two distinct winners emerge: <strong>GQA+SWA &amp; Engram</strong> lead wall-clock Time-to-PPL, while <strong>Looped Core + MTP</strong> leads intelligence per inference parameter.
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Configuration (on 135M SOTA v4 FP8 base)</th>
+          <th class="num">Params (Infer)</th>
+          <th class="num">Steady tok/s</th>
+          <th class="num">Time &rarr; PPL 52</th>
+          <th class="num">Time &rarr; PPL 50</th>
+          <th class="num">40M Val PPL</th>
+          <th class="num">&Delta; PPL</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Baseline <span class="subtext">12L MHA + U-Net + resid/x0</span></td>
+          <td class="num">135.3M</td>
+          <td class="num">186.4k</td>
+          <td class="num">187.1s</td>
+          <td class="num">206.1s</td>
+          <td class="num">49.41</td>
+          <td class="num subtext">&mdash;</td>
+        </tr>
+        <tr>
+          <td>+ 64M DRAM Engram <span class="subtext">default in configs/*.conf</span></td>
+          <td class="num">200.1M (136M act)</td>
+          <td class="num">181.7k</td>
+          <td class="num">185.3s</td>
+          <td class="num em-load">202.7s</td>
+          <td class="num em-load">48.68</td>
+          <td class="num em-load">&minus;0.73</td>
+        </tr>
+        <tr>
+          <td>1. + KV Short-Conv <span class="subtext">kv_sconv = 4</span></td>
+          <td class="num">135.4M</td>
+          <td class="num">141.1k</td>
+          <td class="num">239.6s</td>
+          <td class="num">268.5s</td>
+          <td class="num">49.38</td>
+          <td class="num">&minus;0.03</td>
+        </tr>
+        <tr>
+          <td>2. + GQA 12Q/4KV + SWA W256 <span class="subtext">3:1 hybrid, 3&times; smaller KV</span></td>
+          <td class="num">125.9M</td>
+          <td class="num em-load">210.5k (+13%)</td>
+          <td class="num em-load">173.6s</td>
+          <td class="num subtext">stopped @ 190s</td>
+          <td class="num">50.44</td>
+          <td class="num">+1.03</td>
+        </tr>
+        <tr>
+          <td>3. + Block AttnRes <span class="subtext">attn_res_block = 3 (works w/ grad_ckpt)</span></td>
+          <td class="num">135.3M</td>
+          <td class="num">170.3k</td>
+          <td class="num">205.3s</td>
+          <td class="num">225.9s</td>
+          <td class="num">49.41</td>
+          <td class="num">0.00</td>
+        </tr>
+        <tr>
+          <td>4. + Looped Core <span class="subtext">L3..L9 &times;2 &rarr; 18 eff L, 0 B/p weights</span></td>
+          <td class="num em-ink">135.3M</td>
+          <td class="num">138.3k</td>
+          <td class="num">244.8s</td>
+          <td class="num">266.4s</td>
+          <td class="num em-load">48.65</td>
+          <td class="num em-load">&minus;0.76</td>
+        </tr>
+        <tr>
+          <td>5. + Multi-Token Prediction <span class="subtext">mtp_depth = 1, w = 0.30 (0 infer cost)</span></td>
+          <td class="num em-ink">135.3M</td>
+          <td class="num">154.5k</td>
+          <td class="num">217.9s</td>
+          <td class="num">239.1s</td>
+          <td class="num em-load">48.73</td>
+          <td class="num em-load">&minus;0.68</td>
+        </tr>
+        <tr>
+          <td>Combined: Looped Core + MTP <span class="subtext">dense-135m-frontier.conf</span></td>
+          <td class="num em-ink">135.3M</td>
+          <td class="num">118.4k</td>
+          <td class="num">279.7s</td>
+          <td class="num">304.4s</td>
+          <td class="num em-read">48.27</td>
+          <td class="num em-read">&minus;1.14</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="caption">
+      GQA + SWA hits PPL 52 13.5s faster than baseline (+13% tok/s, &minus;12% VRAM, 3&times; smaller KV cache) despite 9.4M fewer parameters. Looped Core and MTP stack nearly additively (&minus;1.14 PPL) at zero extra inference weight VRAM.
+    </p>
+  </section>
+
+  <!-- Section 4: Blackwell NVFP4 MoE & 19B MoE+Engram Scale -->
+  <section>
+    <div class="sec-head">
+      <h2>Blackwell sm_120 NVFP4 MoE experts &amp; 19B Host-DRAM Engram</h2>
+    </div>
+    <p class="sec-note">
+      <code>--nvfp4-experts</code> runs routed MoE expert forward and <code>dX</code> GEMMs on native <code>CUDA_R_4F_E2M1</code> Tensor Cores (<code>128&times;4</code> swizzled <code>VEC16_UE4M3</code> scales, 2D <code>16&times;16</code> weight quant from <code>2.02 B/p</code> FP8-SR master weights, SR on <code>dY</code>, <code>FP8 E5M2</code> <code>dW</code>) while keeping attention, shared FFN, router, and embeddings in FP8/BF16.
+    </p>
+    <table>
+      <thead>
+        <tr>
+          <th>Hardware Benchmark (RTX PRO 6000 Blackwell)</th>
+          <th class="num">FP8 Experts</th>
+          <th class="num">NVFP4 Experts</th>
+          <th class="num">Delta / Footprint</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>moe-518m</code> (135M active) &mdash; 40.0M FineWeb-Edu Val PPL</td>
+          <td class="num">51.03</td>
+          <td class="num em-load">50.67</td>
+          <td class="num em-load">&minus;0.36 PPL (lower at all 15 evals)</td>
+        </tr>
+        <tr>
+          <td><code>moe-518m</code> live peak VRAM</td>
+          <td class="num">7.95 GiB</td>
+          <td class="num em-load">7.55 GiB</td>
+          <td class="num em-load">&minus;400 MiB (no FP8 act buffers)</td>
+        </tr>
+        <tr>
+          <td><code>moe-10b-coarse</code> (10.2B-A1.15B, E=32 d_exp=3072) expert fwd</td>
+          <td class="num">3.49 ms/L</td>
+          <td class="num em-load">2.19 ms/L</td>
+          <td class="num em-load">1.59&times; faster</td>
+        </tr>
+        <tr>
+          <td><code>moe-10b-coarse</code> full <code>fwd+bwd</code> (32K tok, grad_ckpt, cached)</td>
+          <td class="num">1,535.9 ms</td>
+          <td class="num em-load">1,433.6 ms</td>
+          <td class="num em-load">+7.1% end-to-end (~21.7k tok/s)</td>
+        </tr>
+        <tr>
+          <td>Raw <code>cublasLt</code> GEMM (1024&times;3072&times;2048 / 4096&times;2048&times;2048)</td>
+          <td class="num">314 / 670 TF</td>
+          <td class="num em-load">570 / 1,046 TF</td>
+          <td class="num em-load">1.82&times; / 1.56&times;</td>
+        </tr>
+        <tr>
+          <td><code>moe-15b-engram4b</code> (<strong>19.05B total</strong> / 1.16B active, 4B DRAM Engram)</td>
+          <td class="num">29.23 GiB base</td>
+          <td class="num em-load">29.27 GiB VRAM</td>
+          <td class="num em-load">+0.04 GiB VRAM + 15.38 GiB RAM (fits 5090!)</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <!-- Section 5: Live Hardware Footprint & Single-GPU Capacity -->
+  <section>
+    <div class="sec-head">
+      <h2>Single-GPU capacity without CPU offloading (SOTA v4 + VRAM Engram)</h2>
       <div class="controls" id="gpuControls">
-        <button data-gb="24">24 GB · 4090</button>
-        <button data-gb="32" class="active">32 GB · 5090</button>
-        <button data-gb="96">96 GB · pro 6000</button>
+        <button data-gb="16">16 GB &middot; 5060 Ti / 5080</button>
+        <button data-gb="24">24 GB &middot; 4090</button>
+        <button data-gb="32" class="active">32 GB &middot; 5090</button>
+        <button data-gb="96">96 GB &middot; PRO 6000</button>
       </div>
     </div>
     <p class="sec-note">
-      Live memory measurements for a 10.21B-A1.15B MoE (T=1024, Chunked Linear-CE, activation checkpointing). Select a GPU ceiling to compare against stock and 8-bit AdamW.
+      Live memory measurements for a 10.21B-A1.15B MoE (T=1024, Chunked Linear-CE, activation checkpointing). Select a GPU ceiling to compare against stock and 8-bit AdamW. Table below reflects SOTA v4 + on-GPU VRAM Engram (4.13 B/p), with default Host-DRAM Engram capacities in parentheses.
     </p>
 
     <div class="bar-list" id="vramBars"></div>
@@ -474,50 +645,50 @@
           <th>Single GPU</th>
           <th class="num">Stock AdamW (16 B/p)</th>
           <th class="num">8-bit AdamW (6 B/p)</th>
-          <th class="num">Yunagi Dense (3.02 B/p)</th>
-          <th class="num">Yunagi FP8-SR MoE (2.02 B/p)</th>
+          <th class="num">Yunagi Dense (3.02 B/p + Engram)</th>
+          <th class="num">Yunagi FP8-SR MoE (2.02 B/p + Engram)</th>
         </tr>
       </thead>
       <tbody>
         <tr>
-          <td>16 GB <span class="subtext">4060 Ti / 5070 Ti</span></td>
+          <td>16 GB <span class="subtext">RTX 4060 Ti / 5060 Ti / 5070 Ti / 5080</span></td>
           <td class="num">~0.8B</td>
           <td class="num">~2.0B</td>
-          <td class="num em-ink">~4.2B dense</td>
-          <td class="num em-load">~6.5B-A0.7B MoE</td>
+          <td class="num em-ink">~3.0B + 512M <span class="subtext">(~3.7B DRAM)</span></td>
+          <td class="num em-load">~5.5B-A0.6B + 512M <span class="subtext">(~6.5B DRAM)</span></td>
         </tr>
         <tr>
-          <td>24 GB <span class="subtext">RTX 4090 · 3090 (BF16)</span></td>
+          <td>24 GB <span class="subtext">RTX 4090 &middot; 3090 (BF16)</span></td>
           <td class="num">~1.3B</td>
           <td class="num">~3.3B</td>
-          <td class="num em-ink">~6.8B dense</td>
-          <td class="num em-load">10.2B-A1.15B (4090+ · 23.6 GiB)</td>
+          <td class="num em-ink">~6.0B + 512M <span class="subtext">(~6.6B DRAM)</span></td>
+          <td class="num em-load">~8.5B-A1B + 1B <span class="subtext">(10.2B + 2B DRAM)</span></td>
         </tr>
         <tr>
           <td>32 GB <span class="subtext">RTX 5090</span></td>
           <td class="num">~1.8B</td>
           <td class="num">~4.6B</td>
-          <td class="num em-ink">~9.2B dense</td>
-          <td class="num em-load">~14B-A1.5B MoE</td>
+          <td class="num em-ink">~8.0B + 1B <span class="subtext">(~9.0B DRAM)</span></td>
+          <td class="num em-load">~12B-A1.2B + 1B <span class="subtext">(15B + 4B DRAM)</span></td>
         </tr>
         <tr>
           <td>96 GB <span class="subtext">RTX PRO 6000</span></td>
           <td class="num">~5.5B</td>
           <td class="num">~14B</td>
-          <td class="num em-ink">~28B dense</td>
-          <td class="num em-load">~42B-A4B MoE</td>
+          <td class="num em-ink">~25B + 3B <span class="subtext">(~28B DRAM)</span></td>
+          <td class="num em-load">~38B-A3.5B + 4B <span class="subtext">(~42B DRAM)</span></td>
         </tr>
       </tbody>
     </table>
   </section>
 
-  <!-- Section 4: Long-run endurance (1.0B tokens) -->
+  <!-- Section 6: Long-run endurance (1.0B-1.2B tokens) -->
   <section>
     <div class="sec-head">
-      <h2>Long-run endurance without quantization drift</h2>
+      <h2>Long-run endurance &amp; full pretrain &rarr; SFT &rarr; HF lifecycle</h2>
     </div>
     <p class="sec-note">
-      Unbiased Philox stochastic rounding and blockwise int8 momentum held clean power-law scaling across 30,518 continuous steps (1.00B tokens) on a 0.15B math reasoning model in 6.2 GiB peak VRAM and 3.2 hours, plus a 400M-token FineWeb-Edu reference run (31.01 PPL).
+      Unbiased Philox stochastic rounding and blockwise int8 momentum held clean power-law scaling across 30,518 continuous steps (1.00B tokens) on a 0.15B math reasoner (6.2 GiB peak VRAM, 3.2 hrs), a 400M FineWeb-Edu reference (31.01 PPL), and a 1.2B-token 286M Engram pretrain + native assistant-only <code>--sft</code> (SmolChat Val PPL 11.41 &rarr; 6.26) exported directly to HuggingFace BF16 &amp; FP8 safetensors (<code>cos = 0.999995</code>).
     </p>
     <svg id="endurChart" viewBox="0 0 880 230"></svg>
     <p class="caption">
@@ -525,13 +696,13 @@
     </p>
   </section>
 
-  <!-- Section 5: Technical moat as editorial spec rows -->
+  <!-- Section 7: Technical moat as editorial spec rows -->
   <section>
     <div class="sec-head">
       <h2>Why AdamW and stock PyTorch cannot match this envelope</h2>
     </div>
     <p class="sec-note">
-      Five co-designed memory, optimizer, and architecture choices compound into 2.02&ndash;3.02 bytes per parameter with zero convergence tax.
+      Six co-designed memory, optimizer, and architecture choices compound into 2.02&ndash;3.02 bytes per parameter with zero convergence tax and full end-to-end usability.
     </p>
     <dl class="specs">
       <div class="spec-row">
@@ -547,23 +718,23 @@
         <dd>Stateless counter-based stochastic rounding eliminates FP32 master weights and error-feedback buffers, verified unbiased down to 1/35th of a single FP8 ULP (0.96000 measured vs 0.96000 expected).</dd>
       </div>
       <div class="spec-row">
-        <dt>Zero-B/p SOTA v4 arch<span class="saving">~0.000 B/p static</span></dt>
-        <dd>Adapts modern Muon &amp; Transformer techniques pioneered in <code>karpathy/nanochat</code> (Polar Express, MuonEq, NorMuon, Cautious WD, <code>smear_gate</code>, <code>resid/x0/backout</code> lambdas, ReLU&sup2; MLP, softcap, FP8 <code>E5M2</code> backward), replacing 1.2 GiB Value Embedding tables with ~18 KB per-head input-dependent <code>v_gate</code> and attention <code>o_gate</code> (algebraic recovery, zero extra activation memory) plus symmetric U-Net skips.</dd>
+        <dt>SOTA v4 + Engram + Frontier<span class="saving">~0 B/p arch &middot; DRAM/VRAM Engram</span></dt>
+        <dd>Adapts modern Muon &amp; Transformer techniques from <code>karpathy/nanochat</code> (Polar Express, MuonEq, NorMuon, Cautious WD, <code>smear_gate</code>, <code>resid/x0/backout</code>, ReLU&sup2;, softcap, FP8 <code>E5M2</code> bwd) plus configurable Qwen4/DeepSeek Engram (<code>4.13 B/p</code> lazy sparse Row-Adam in DRAM or VRAM) and 5 optional frontier extensions (<code>kv_sconv</code>, GQA+SWA, Block AttnRes, Looped Core, MTP).</dd>
       </div>
       <div class="spec-row">
-        <dt>Blackwell NVFP4 MoE experts<span class="saving">sm_120 · 1.59&times; fwd · &minus;0.36 PPL</span></dt>
-        <dd>Optional <code>--nvfp4-experts</code> runs routed MoE expert forward and <code>dX</code> GEMMs on native <code>CUDA_R_4F_E2M1</code> Tensor Cores with <code>128&times;4</code> swizzled <code>VEC16_UE4M3</code> micro-scales, 2D <code>16&times;16</code> weight quantization from <code>2.02 B/p</code> FP8-SR master weights, stochastic rounding on <code>dY</code>, and <code>FP8 E5M2&times;E4M3</code> <code>dW</code> (reaching <code>570&ndash;1,046 TFLOPS</code> raw, <code>1.59&times;</code> faster expert forward on <code>10.2B-A1.15B</code> coarse MoE, and <code>50.67</code> vs <code>51.03</code> Val PPL on <code>40.0M</code> FineWeb-Edu <code>moe-518m</code>).</dd>
+        <dt>Blackwell NVFP4 MoE experts<span class="saving">sm_120 &middot; 1.59&times; fwd &middot; &minus;0.36 PPL</span></dt>
+        <dd>Optional <code>--nvfp4-experts</code> runs routed MoE expert forward and <code>dX</code> GEMMs on native <code>CUDA_R_4F_E2M1</code> Tensor Cores (<code>128&times;4</code> swizzled <code>VEC16_UE4M3</code> micro-scales, 2D <code>16&times;16</code> weight quantization from <code>2.02 B/p</code> FP8-SR master weights, SR on <code>dY</code>, <code>FP8 E5M2</code> <code>dW</code>) &mdash; up to <code>1,046 TFLOPS</code> raw and <code>50.67</code> vs <code>51.03</code> PPL on <code>moe-518m</code>.</dd>
       </div>
       <div class="spec-row">
-        <dt>Pure Rust + multi-arch CUDA<span class="saving">sm_80&ndash;sm_120 · zero compile</span></dt>
-        <dd>Single native fatbin supporting Ampere (<code>sm_80/86</code> BF16), Ada (<code>sm_89</code> FP8), Hopper (<code>sm_90</code> FP8), and Blackwell (<code>sm_120</code> FP8 + NVFP4 experts + PTX forward-compat), with PTX <code>mma.sync</code> FlashAttention-2, 8-stream concurrent <code>cublasLt</code> MoE dispatch, and O(1)-memory Chunked Linear-CE.</dd>
+        <dt>Full lifecycle &amp; multi-arch CUDA<span class="saving">sm_80&ndash;sm_120 &middot; 18/18 tests</span></dt>
+        <dd>Single native fatbin supporting Ampere (<code>sm_80/86</code>), Ada (<code>sm_89</code>), Hopper (<code>sm_90</code>), and Blackwell (<code>sm_120</code>: RTX 5060 Ti 16GB / 5070 Ti / 5080 / 5090 / PRO 6000) with atomic zero-tax <code>TSK2</code> resume, native assistant-masked <code>--sft</code>, and HuggingFace BF16/FP8 safetensors export.</dd>
       </div>
     </dl>
   </section>
 
   <footer>
-    <span>Yunagi pretraining engine · github.com/raspy135/Yunagi</span>
-    <span>Measured on NVIDIA RTX PRO 6000 Blackwell · CUDA 13.5</span>
+    <span>Yunagi pretraining engine &middot; github.com/raspy135/Yunagi</span>
+    <span>Measured on NVIDIA RTX PRO 6000 Blackwell &middot; CUDA 13.5 &middot; 18/18 CUDA self-tests passing</span>
   </footer>
 
 </div>
@@ -584,28 +755,41 @@ function svgEl(tag, attrs = {}, text = null) {
 function showTT(e, html) {
   tt.innerHTML = html;
   tt.style.opacity = 1;
-  tt.style.left = Math.min(window.innerWidth - 235, e.clientX + 14) + "px";
+  tt.style.left = Math.min(window.innerWidth - 245, e.clientX + 14) + "px";
   tt.style.top = Math.max(12, e.clientY - 18) + "px";
 }
 function hideTT() { tt.style.opacity = 0; }
 
 // ---- 1. Main Log-Log Convergence Chart (40M FineWeb-Edu) ----
 const CONV = {
-  yunagi: {
-    name: "Yunagi SOTA v4", color: () => css("--load"),
+  frontier: {
+    name: "Yunagi Looped Core + MTP", label: "48.27 (Loop+MTP)", color: () => css("--read"),
     pts: [
-      {s:25,tok:0.819,tr:4.41,wl:4.41,ppl:1548.37},{s:50,tok:1.638,tr:8.70,wl:8.99,ppl:610.55},
-      {s:100,tok:3.277,tr:17.33,wl:17.91,ppl:302.93},{s:200,tok:6.554,tr:34.79,wl:35.66,ppl:163.19},
-      {s:300,tok:9.830,tr:52.38,wl:53.55,ppl:115.03},{s:400,tok:13.107,tr:70.14,wl:71.61,ppl:95.06},
-      {s:500,tok:16.384,tr:87.85,wl:89.62,ppl:82.37},{s:600,tok:19.661,tr:105.61,wl:107.68,ppl:72.42},
-      {s:700,tok:22.938,tr:123.54,wl:125.90,ppl:65.63},{s:800,tok:26.214,tr:141.35,wl:144.01,ppl:60.27},
-      {s:900,tok:29.491,tr:158.76,wl:161.70,ppl:56.55},{s:1000,tok:32.768,tr:176.38,wl:179.62,ppl:53.42},
-      {s:1100,tok:36.045,tr:193.93,wl:197.46,ppl:51.11},{s:1200,tok:39.322,tr:211.07,wl:214.90,ppl:49.56},
-      {s:1221,tok:40.010,tr:214.65,wl:218.76,ppl:49.41}
+      {s:25,tok:0.819,tr:6.85,wl:6.85,ppl:1626.86},{s:50,tok:1.638,tr:13.63,wl:14.03,ppl:629.73},
+      {s:100,tok:3.277,tr:27.25,wl:28.04,ppl:317.91},{s:200,tok:6.554,tr:54.62,wl:55.81,ppl:167.48},
+      {s:300,tok:9.830,tr:82.08,wl:83.66,ppl:118.93},{s:400,tok:13.107,tr:109.55,wl:111.53,ppl:95.32},
+      {s:500,tok:16.384,tr:136.94,wl:139.31,ppl:81.57},{s:600,tok:19.661,tr:168.31,wl:171.07,ppl:71.35},
+      {s:700,tok:22.938,tr:195.61,wl:198.77,ppl:64.41},{s:800,tok:26.214,tr:222.88,wl:226.43,ppl:58.99},
+      {s:900,tok:29.491,tr:250.16,wl:254.10,ppl:55.30},{s:1000,tok:32.768,tr:277.47,wl:281.81,ppl:52.18},
+      {s:1100,tok:36.045,tr:304.78,wl:309.52,ppl:49.97},{s:1200,tok:39.322,tr:332.15,wl:337.27,ppl:48.44},
+      {s:1221,tok:40.010,tr:337.88,wl:343.40,ppl:48.27}
+    ]
+  },
+  engram: {
+    name: "Yunagi SOTA v4 + 64M Engram", label: "48.68 (Engram)", color: () => css("--load"),
+    pts: [
+      {s:25,tok:0.819,tr:4.56,wl:4.56,ppl:1579.38},{s:50,tok:1.638,tr:8.98,wl:9.29,ppl:605.89},
+      {s:100,tok:3.277,tr:17.86,wl:18.46,ppl:303.11},{s:200,tok:6.554,tr:35.66,wl:36.57,ppl:164.00},
+      {s:300,tok:9.830,tr:53.64,wl:54.86,ppl:118.30},{s:400,tok:13.107,tr:71.63,wl:73.15,ppl:94.96},
+      {s:500,tok:16.384,tr:89.63,wl:91.45,ppl:81.93},{s:600,tok:19.661,tr:107.73,wl:109.86,ppl:71.51},
+      {s:700,tok:22.938,tr:125.79,wl:128.22,ppl:64.72},{s:800,tok:26.214,tr:143.90,wl:146.65,ppl:59.44},
+      {s:900,tok:29.491,tr:162.09,wl:165.16,ppl:55.68},{s:1000,tok:32.768,tr:180.28,wl:183.65,ppl:52.64},
+      {s:1100,tok:36.045,tr:198.36,wl:202.05,ppl:50.38},{s:1200,tok:39.322,tr:216.48,wl:220.47,ppl:48.82},
+      {s:1221,tok:40.010,tr:220.25,wl:224.54,ppl:48.68}
     ]
   },
   nano: {
-    name: "nanochat d12", color: () => css("--warm"),
+    name: "nanochat d12", label: "50.54 (nanochat)", color: () => css("--warm"),
     pts: [
       {s:25,tok:0.819,tr:4.06,wl:18.40,ppl:1557.70},{s:50,tok:1.638,tr:8.09,wl:22.43,ppl:657.06},
       {s:100,tok:3.277,tr:16.24,wl:30.58,ppl:405.96},{s:200,tok:6.554,tr:32.28,wl:46.62,ppl:207.02},
@@ -618,7 +802,7 @@ const CONV = {
     ]
   },
   adam: {
-    name: "PyTorch AdamW", color: () => css("--miss"),
+    name: "PyTorch AdamW", label: "87.82 (AdamW)", color: () => css("--miss"),
     pts: [
       {s:25,tok:0.819,tr:25.48,wl:25.48,ppl:6857.16},{s:50,tok:1.638,tr:31.64,wl:31.64,ppl:2117.59},
       {s:100,tok:3.277,tr:43.73,wl:43.73,ppl:835.07},{s:200,tok:6.554,tr:67.11,wl:67.11,ppl:417.03},
@@ -636,56 +820,54 @@ let convMode = "tok";
 function drawConv() {
   const svg = document.getElementById("convChart");
   svg.innerHTML = "";
-  const W = 880, H = 340, pad = { l: 54, r: 74, t: 14, b: 36 };
+  const W = 880, H = 350, pad = { l: 54, r: 126, t: 14, b: 42 };
   const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
   const xCfg = convMode === "tok"
     ? { min: 0.75, max: 44, ticks: [1, 2, 5, 10, 20, 40], fmt: v => v + "M", cap: "Identical binary FineWeb-Edu shards (T=512, 32,768 tokens/step, RTX PRO 6000). Log-log scale; lower is better." }
-    : { min: 3.5, max: 330, ticks: [5, 10, 20, 50, 100, 200, 300], fmt: v => v + "s",
+    : { min: 3.5, max: 375, ticks: [5, 10, 20, 50, 100, 200, 350], fmt: v => v + "s",
         cap: convMode === "tr"
-          ? "Pure training seconds (excludes nanochat's 14.3s torch.compile startup and Yunagi's 4.1s validation evals)."
-          : "End-to-end wall seconds (includes nanochat's 14.3s torch.compile startup and Yunagi's 4.1s validation evals)." };
+          ? "Pure training seconds (excludes nanochat's 14.3s torch.compile startup and Yunagi's validation evals)."
+          : "End-to-end wall seconds (includes nanochat's 14.3s torch.compile startup and Yunagi's validation evals)." };
   document.getElementById("convCaption").textContent = xCfg.cap;
 
-  const yMin = 45, yMax = 8000, yTicks = [50, 80, 150, 300, 600, 1500, 5000];
+  const yMin = 44, yMax = 8000, yTicks = [50, 80, 150, 300, 600, 1500, 5000];
   const lx = v => pad.l + ((Math.log10(v) - Math.log10(xCfg.min)) / (Math.log10(xCfg.max) - Math.log10(xCfg.min))) * pw;
   const ly = v => pad.t + ph - ((Math.log10(v) - Math.log10(yMin)) / (Math.log10(yMax) - Math.log10(yMin))) * ph;
   const rule = css("--rule"), muted = css("--muted");
 
-  // Gridlines at 40% opacity; axes 1px --rule, no enclosing box
   for (const xt of xCfg.ticks) {
     const x = lx(xt);
     svg.appendChild(svgEl("line", { x1:x, y1:pad.t, x2:x, y2:pad.t+ph, stroke:rule, "stroke-opacity":0.4, "stroke-width":1 }));
-    svg.appendChild(svgEl("text", { x, y:pad.t+ph+19, fill:muted, "font-size":12, "text-anchor":"middle", "font-family":css("--serif") }, xCfg.fmt(xt)));
+    svg.appendChild(svgEl("text", { x, y:pad.t+ph+20, fill:muted, "font-size":12, "text-anchor":"middle", "font-family":css("--serif") }, xCfg.fmt(xt)));
   }
   for (const yt of yTicks) {
     const y = ly(yt);
     svg.appendChild(svgEl("line", { x1:pad.l, y1:y, x2:pad.l+pw, y2:y, stroke:rule, "stroke-opacity":0.4, "stroke-width":1 }));
     svg.appendChild(svgEl("text", { x:pad.l-10, y:y+4, fill:muted, "font-size":12, "text-anchor":"end", "font-family":css("--serif") }, String(yt)));
   }
-  // Left & bottom axes only (no box)
   svg.appendChild(svgEl("line", { x1:pad.l, y1:pad.t, x2:pad.l, y2:pad.t+ph, stroke:rule, "stroke-width":1 }));
   svg.appendChild(svgEl("line", { x1:pad.l, y1:pad.t+ph, x2:pad.l+pw, y2:pad.t+ph, stroke:rule, "stroke-width":1 }));
 
-  // Subtle iso-PPL guide at nanochat final 50.54
   const yNc = ly(50.54);
   svg.appendChild(svgEl("line", { x1:pad.l, y1:yNc, x2:pad.l+pw, y2:yNc, stroke:css("--warm"), "stroke-dasharray":"3 4", "stroke-opacity":0.45 }));
 
-  for (const key of ["adam", "nano", "yunagi"]) {
+  const order = ["adam", "nano", "engram", "frontier"];
+  for (const key of order) {
     const s = CONV[key], col = s.color();
     const d = s.pts.map((p, i) => `${i===0?"M":"L"}${lx(p[convMode]).toFixed(1)},${ly(p.ppl).toFixed(1)}`).join(" ");
     svg.appendChild(svgEl("path", {
       d, fill:"none", stroke:col,
-      "stroke-width": key === "yunagi" ? 2.4 : 1.7,
+      "stroke-width": (key === "engram" || key === "frontier") ? 2.2 : 1.7,
       "stroke-dasharray": key === "adam" ? "5 4" : "none"
     }));
     for (const p of s.pts) {
       const c = svgEl("circle", {
-        cx:lx(p[convMode]), cy:ly(p.ppl), r:key==="yunagi"?3.2:2.4,
-        fill:col, stroke:css("--field"), "stroke-width":1.2, style:"cursor:pointer"
+        cx:lx(p[convMode]), cy:ly(p.ppl), r:(key==="engram"||key==="frontier")?3.0:2.3,
+        fill:col, stroke:css("--field"), "stroke-width":1.1, style:"cursor:pointer"
       });
       c.addEventListener("mousemove", e => {
         const nc = CONV.nano.pts.find(q => q.s === p.s);
-        const diff = (key === "yunagi" && nc) ? ` (${(p.ppl - nc.ppl).toFixed(2)} vs nanochat)` : "";
+        const diff = ((key === "engram" || key === "frontier") && nc) ? ` (${(p.ppl - nc.ppl).toFixed(2)} vs nanochat)` : "";
         showTT(e, `<div class="tt-title" style="color:${col}">${s.name}</div>
           <div class="tt-row"><span>Step</span><strong>${p.s}</strong></div>
           <div class="tt-row"><span>Tokens</span><strong>${p.tok.toFixed(2)}M</strong></div>
@@ -697,11 +879,22 @@ function drawConv() {
       svg.appendChild(c);
     }
     const last = s.pts[s.pts.length - 1];
-    const dy = key === "yunagi" ? 7 : (key === "nano" ? -6 : 4);
+    const ex = lx(last[convMode]), ey = ly(last.ppl);
+    // Clean non-overlapping vertical label stagger in token mode & time mode
+    let dy = 4;
+    if (convMode === "tok") {
+      if (key === "nano") dy = -11;
+      else if (key === "engram") dy = 2;
+      else if (key === "frontier") dy = 15;
+    } else {
+      if (key === "nano") dy = -10;
+      else if (key === "engram") dy = 14;
+      else if (key === "frontier") dy = 4;
+    }
     svg.appendChild(svgEl("text", {
-      x: lx(last[convMode]) + 8, y: ly(last.ppl) + dy,
-      fill: col, "font-size": 12.5, "font-family": css("--serif")
-    }, `${last.ppl.toFixed(2)}`));
+      x: ex + 8, y: ey + dy,
+      fill: col, "font-size": 12, "font-family": css("--serif")
+    }, s.label));
   }
 }
 
@@ -742,11 +935,13 @@ function drawBars() {
     `;
     host.appendChild(row);
   }
-  document.getElementById("gpuNote").textContent = selGpu === 24
-    ? "At 24 GB (RTX 4090), only Yunagi FP8-SR MoE (23.6 GiB) fits a 10.21B-A1.15B model in VRAM; fair 8-bit AdamW exceeds capacity by 35 GiB."
+  document.getElementById("gpuNote").textContent = selGpu === 16
+    ? "At 16 GB (RTX 4060 Ti / 5060 Ti 16GB / 5070 Ti / 5080), 10.2B MoE overflows, while Yunagi fits up to ~3.7B dense or ~6.5B-A0.7B MoE (+2B DRAM Engram), or ~5.5B-A0.6B + 512M VRAM Engram."
+    : selGpu === 24
+    ? "At 24 GB (RTX 4090), only Yunagi FP8-SR MoE (23.6 GiB) fits a 10.21B-A1.15B model in VRAM (+2B DRAM Engram); fair 8-bit AdamW exceeds capacity by 35 GiB."
     : selGpu === 32
-    ? "At 32 GB (RTX 5090), both Yunagi FP8-SR (23.6 GiB, leaving 8.4 GiB free) and BF16 Zero-G (30.3 GiB) fit without CPU offloading; fair 8-bit AdamW overflows by 27 GiB."
-    : "At 96 GB (RTX PRO 6000), Yunagi FP8-SR uses 24.6% of memory (scaling up to ~42B-A4B MoE); stock FP32 AdamW still overflows by 58 GiB.";
+    ? "At 32 GB (RTX 5090), both Yunagi FP8-SR (23.6 GiB, leaving 8.4 GiB free) and BF16 Zero-G (30.3 GiB) fit without CPU offloading — and 15B-A1B + 4B DRAM Engram (19.05B total) fits at 29.3 GiB static."
+    : "At 96 GB (RTX PRO 6000), Yunagi FP8-SR uses 24.6% of memory (scaling up to ~38B + 4B VRAM Engram or ~42B MoE); stock FP32 AdamW still overflows by 58 GiB.";
 }
 document.querySelectorAll("#gpuControls button").forEach(btn => {
   btn.onclick = () => {
@@ -774,7 +969,7 @@ const WEB_400M = [
 function drawEndur() {
   const svg = document.getElementById("endurChart");
   svg.innerHTML = "";
-  const W = 880, H = 230, pad = { l: 54, r: 95, t: 12, b: 32 };
+  const W = 880, H = 230, pad = { l: 54, r: 105, t: 12, b: 32 };
   const pw = W - pad.l - pad.r, ph = H - pad.t - pad.b;
   const xMin = 1.4, xMax = 1120, xTicks = [2, 5, 10, 25, 100, 250, 500, 1000];
   const yMin = 9, yMax = 2400, yTicks = [10, 20, 50, 150, 500, 1500];
@@ -795,7 +990,6 @@ function drawEndur() {
   svg.appendChild(svgEl("line", { x1:pad.l, y1:pad.t, x2:pad.l, y2:pad.t+ph, stroke:rule }));
   svg.appendChild(svgEl("line", { x1:pad.l, y1:pad.t+ph, x2:pad.l+pw, y2:pad.t+ph, stroke:rule }));
 
-  // Web 400M ref
   svg.appendChild(svgEl("path", {
     d: WEB_400M.map((p,i)=>`${i===0?"M":"L"}${lx(p.tok).toFixed(1)},${ly(p.ppl).toFixed(1)}`).join(" "),
     fill:"none", stroke:css("--cell"), "stroke-width":1.6, "stroke-dasharray":"4 4"
@@ -803,7 +997,6 @@ function drawEndur() {
   const wl = WEB_400M[WEB_400M.length-1];
   svg.appendChild(svgEl("text", { x:lx(wl.tok)+8, y:ly(wl.ppl)+4, fill:css("--cell"), "font-size":12, "font-family":css("--serif") }, "31.01 (400M web)"));
 
-  // Math 1B Phase 1 + Phase 2
   const p1 = MATH_1B.filter(p => p.ph === 1);
   const p2 = [p1[p1.length - 1], ...MATH_1B.filter(p => p.ph === 2)];
   svg.appendChild(svgEl("path", { d: p1.map((p,i)=>`${i===0?"M":"L"}${lx(p.tok).toFixed(1)},${ly(p.ppl).toFixed(1)}`).join(" "), fill:"none", stroke:css("--fibre"), "stroke-width":2 }));
