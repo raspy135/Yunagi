@@ -68,11 +68,16 @@ fn main() {
     });
 
     let (nvcc, cuda_root_win) = if cfg!(windows) {
-        let root = find_windows_cuda_root().expect("Could not find CUDA Toolkit on Windows");
+        let root = find_windows_cuda_root().expect("Could not find CUDA Toolkit on Windows (set CUDA_PATH)");
         let n = root.join("bin").join("nvcc.exe");
         (n, Some(root))
     } else {
-        (PathBuf::from(env::var("NVCC").unwrap_or_else(|_| "/usr/local/cuda/bin/nvcc".to_string())), None)
+        let n = env::var("NVCC").ok().map(PathBuf::from)
+            .or_else(|| env::var("CUDA_HOME").ok().map(|p| PathBuf::from(p).join("bin").join("nvcc")).filter(|p| p.exists()))
+            .or_else(|| env::var("CUDA_PATH").ok().map(|p| PathBuf::from(p).join("bin").join("nvcc")).filter(|p| p.exists()))
+            .or_else(|| { let p = PathBuf::from("/usr/local/cuda/bin/nvcc"); p.exists().then_some(p) })
+            .unwrap_or_else(|| PathBuf::from("nvcc"));
+        (n, None)
     };
 
     let obj = out_dir.join(if cfg!(windows) { "muon_cuda.obj" } else { "muon_cuda.o" });
@@ -144,6 +149,14 @@ fn main() {
         println!("cargo:rustc-link-lib=cublas");
         println!("cargo:rustc-link-lib=cublasLt");
     } else {
+        for var in ["CUDA_HOME", "CUDA_PATH"] {
+            if let Ok(root) = env::var(var) {
+                let lib64 = Path::new(&root).join("lib64");
+                if lib64.exists() {
+                    println!("cargo:rustc-link-search=native={}", lib64.display());
+                }
+            }
+        }
         println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
         println!("cargo:rustc-link-lib=cudart");
         println!("cargo:rustc-link-lib=cublas");

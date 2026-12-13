@@ -151,6 +151,7 @@ struct MuonParam {
     v_state: GpuBuf<f32>, // NorMuon factored 2nd moment (~0.004 B/p)
     rows: usize,
     cols: usize,
+    #[allow(dead_code)]
     chunks: usize,
 }
 impl MuonParam {
@@ -610,6 +611,7 @@ struct Workspace {
     dv0_acc: GpuBuf<f32>,
     dx: GpuBuf<Bf16>,
     tmp1: GpuBuf<Bf16>,
+    #[allow(dead_code)]
     tmp2: GpuBuf<Bf16>,
     dq: GpuBuf<Bf16>,
     dk: GpuBuf<Bf16>,
@@ -961,6 +963,7 @@ impl Model {
         assert_eq!(rc, 0, "GEMM failed (rc={rc}, m={m}, n={n}, k={k})");
     }
 
+    #[allow(dead_code)]
     fn gemm_bwd(&self, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32,
                 a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32, beta: f32, c: *mut Bf16, ldc: i32) {
         let rc = unsafe {
@@ -1027,7 +1030,7 @@ impl Model {
         unsafe { tm_mem_info(&mut free_b, &mut tot_b); }
         let used_gib = (tot_b - free_b) as f64 / (1024.0 * 1024.0 * 1024.0);
         println!(
-            "[tsuki-muon {}] total={:.2}M active={:.2}M | fp8_gemm={} fp8_experts={} grad_ckpt={}",
+            "[yunagi {}] total={:.2}M active={:.2}M | fp8_gemm={} fp8_experts={} grad_ckpt={}",
             self.cfg.preset, total_p as f64 / 1e6, active_p as f64 / 1e6,
             self.cfg.fp8_gemm, self.cfg.fp8_experts, self.cfg.grad_ckpt
         );
@@ -2255,7 +2258,7 @@ impl Model {
 // Built-in CUDA Self-Tests (--self-test)
 // ============================================================================
 fn run_self_tests() {
-    println!("=== Tsuki-Muon Rust/CUDA Self-Tests ===");
+    println!("=== Yunagi Rust/CUDA Self-Tests ===");
     unsafe { assert_eq!(tm_init(64), 0); }
 
     // 1. BF16 SR sub-ULP unbiasedness (1.0 - 40 * 1e-4 = 0.996)
@@ -3135,7 +3138,7 @@ fn main() {
     let train_tot = (wall_tot - eval_sec_acc).max(1e-3);
     let steady_tps = steady_t0.map(|s| steady_toks as f64 / (s.elapsed().as_secs_f64() - eval_sec_acc).max(1e-3)).unwrap_or(0.0);
     println!(
-        "\nDONE [tsuki-muon {}] train={:.1}s (wall={:.1}s, eval={:.1}s) | steady={:.1}K tok/s | final_val_ppl={:.2}",
+        "\nDONE [yunagi {}] train={:.1}s (wall={:.1}s, eval={:.1}s) | steady={:.1}K tok/s | final_val_ppl={:.2}",
         cfg.preset, train_tot, wall_tot, eval_sec_acc, steady_tps / 1e3, last_ppl
     );
 }

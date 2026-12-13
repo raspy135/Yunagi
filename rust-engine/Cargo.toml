@@ -1,14 +1,16 @@
 [package]
-name = "tsuki-muon"
+name = "yunagi"
 version = "0.2.0"
 edition = "2021"
+description = "An experimental, memory-efficient LLM pretraining engine for consumer GPUs."
+license = "MIT"
 
 [[bin]]
-name = "tsuki-muon"
+name = "yunagi"
 path = "src/muon_main.rs"
 
 [dependencies]
-# Zero bloat — pure Rust + native Blackwell CUDA/cuBLAS/cublasLt!
+# Zero Rust crate dependencies — pure std + native CUDA/cuBLAS/cublasLt.
 
 [profile.release]
 opt-level = 3
