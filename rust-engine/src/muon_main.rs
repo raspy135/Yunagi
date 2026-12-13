@@ -376,7 +376,10 @@ struct Config {
     sota_arch: bool,    // 0 B/p SOTA arch: zero-init proj, post-embed norm, smear_gate, resid/x0/backout lambdas, softcap=15
     relu2: bool,        // ReLU^2 MLP (2 GEMMs, 0 per-layer z_ff buffer -> lower peak VRAM & faster!)
     softcap: f32,
+    use_lm_bias: bool,
     init_gamma: Option<f32>, // arXiv:2606.17945 gamma-init: std = d_in^(-gamma) (e.g. gamma=1.0)
+    load_init: Option<String>, // CIDI: optional binary weight override file ("TSKI" v1)
+    dump_init: Option<String>, // CIDI: dump exact seed-matched baseline weights ("TSKI" v1) and exit
     momentum_sr: bool,
     bias_gamma: f32,
     warmup: usize,
@@ -394,7 +397,7 @@ impl Config {
                 seq_len: 512, mb: 16, grad_accum: 4,
                 tied_embed: false, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: false, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
             },
             "moe-518m" => Self {
@@ -404,7 +407,7 @@ impl Config {
                 seq_len: 512, mb: 16, grad_accum: 4,
                 tied_embed: false, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: false, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 6e-4, min_lr: 6e-5, embed_lr: None, head_lr: None, muon_lr: 4.8e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 1221, seed: 12345,
             },
             "1b" => Self {
@@ -414,7 +417,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "2b" => Self {
@@ -424,7 +427,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: false, fp8_experts: false, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-10b" => Self {
@@ -434,7 +437,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-20b" => Self {
@@ -444,7 +447,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             "moe-40b" => Self {
@@ -454,7 +457,7 @@ impl Config {
                 seq_len: 1024, mb: 4, grad_accum: 4,
                 tied_embed: true, qk_norm: true, v_resid: true,
                 fp8_gemm: true, fp8_experts: true, grad_ckpt: true, ckpt_layers: None, cache_fp8_wt: false, auto_vram: false, turbo_aol: false, dion_div: 1, profile_detail: false,
-                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, init_gamma: None,
+                lr: 3e-4, min_lr: 3e-5, embed_lr: None, head_lr: None, muon_lr: 2.4e-3, muon_wd: 0.1, muon_beta: 0.90, normuon_beta2: 0.90, use_wsd: false, no_grad_clip: false, sota_arch: false, relu2: false, softcap: 0.0, use_lm_bias: true, init_gamma: None, load_init: None, dump_init: None,
                 momentum_sr: false, bias_gamma: 0.002, warmup: 300, steps: 6, seed: 12345,
             },
             other => panic!("Unknown preset '{other}'. Use: 135m | 1b | 2b | moe-518m | moe-10b | moe-20b | moe-40b"),
@@ -913,6 +916,18 @@ impl Model {
         assert_eq!(rc, 0, "GEMM failed (rc={rc}, m={m}, n={n}, k={k})");
     }
 
+    fn gemm_bwd(&self, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: f32,
+                a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32, beta: f32, c: *mut Bf16, ldc: i32) {
+        let rc = unsafe {
+            if self.cfg.fp8_gemm {
+                tm_gemm_fp8_e5m2_bf16(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+            } else {
+                tm_gemm_bf16(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+            }
+        };
+        assert_eq!(rc, 0, "GEMM bwd failed (rc={rc}, m={m}, n={n}, k={k})");
+    }
+
     fn print_memory_summary(&self) {
         let mut muon_n = 0usize;
         let mut muon_b = 0usize;
@@ -959,6 +974,97 @@ impl Model {
         );
     }
 
+    fn load_init_bin(&mut self, path: &str) {
+        let mut f = File::open(path).unwrap_or_else(|e| panic!("Failed to open --load-init '{path}': {e}"));
+        let mut magic = [0u8; 4];
+        f.read_exact(&mut magic).unwrap();
+        assert_eq!(&magic, b"TSKI", "Invalid CIDI init magic in {path}");
+        let mut hdr = [0u8; 8];
+        f.read_exact(&mut hdr).unwrap();
+        let ver = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let n_tensors = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        assert_eq!(ver, 1, "Unsupported CIDI init version {ver}");
+        let mut loaded = 0usize;
+        for _ in 0..n_tensors {
+            let mut nlen_b = [0u8; 4];
+            f.read_exact(&mut nlen_b).unwrap();
+            let nlen = u32::from_le_bytes(nlen_b) as usize;
+            let mut name_b = vec![0u8; nlen];
+            f.read_exact(&mut name_b).unwrap();
+            let name = String::from_utf8(name_b).unwrap();
+            let mut nel_b = [0u8; 8];
+            f.read_exact(&mut nel_b).unwrap();
+            let nel = u64::from_le_bytes(nel_b) as usize;
+            let mut raw = vec![Bf16(0); nel];
+            let raw_u8 = unsafe { std::slice::from_raw_parts_mut(raw.as_mut_ptr() as *mut u8, nel * 2) };
+            f.read_exact(raw_u8).unwrap();
+
+            let dst: &GpuBuf<Bf16> = match name.as_str() {
+                "embed" => &self.embed.w,
+                "lm_head" => &self.lm_head.as_ref().expect("lm_head tied").w,
+                "lm_bias" => &self.lm_bias.w,
+                "norm_f" => &self.norm_f.w,
+                "smear_w" => &self.smear_w.as_ref().expect("no smear_w").w,
+                "smear_lam" => &self.smear_lam.as_ref().expect("no smear_lam").w,
+                "backout_lam" => &self.backout_lam.as_ref().expect("no backout_lam").w,
+                other => {
+                    let mut parts = other.split('.');
+                    let l_str = parts.next().unwrap();
+                    let w_str = parts.next().unwrap();
+                    assert!(l_str.starts_with('l'), "Unknown tensor name '{other}'");
+                    let li: usize = l_str[1..].parse().unwrap();
+                    let l = &self.layers[li];
+                    match w_str {
+                        "wqkv" => &l.wqkv.w,
+                        "wo" => &l.wo.w,
+                        "w13" => &l.w13.as_ref().expect("no dense w13").w,
+                        "w2" => &l.w2.as_ref().expect("no dense w2").w,
+                        "sh_w13" => &l.sh_w13.as_ref().expect("no sh_w13").w,
+                        "sh_w2" => &l.sh_w2.as_ref().expect("no sh_w2").w,
+                        "resid_lam" => &l.resid_lam.as_ref().expect("no resid_lam").w,
+                        "x0_lam" => &l.x0_lam.as_ref().expect("no x0_lam").w,
+                        _ => panic!("Unknown layer tensor '{other}'"),
+                    }
+                }
+            };
+            assert_eq!(dst.len, nel, "Shape mismatch for '{name}': model={}, file={nel}", dst.len);
+            dst.copy_from_host(&raw);
+            loaded += 1;
+        }
+        unsafe { tm_sync(); }
+        println!("  [CIDI] Loaded {loaded} tensors from {path}");
+    }
+
+    fn dump_init_bin(&self, path: &str) {
+        if let Some(p) = Path::new(path).parent() { let _ = std::fs::create_dir_all(p); }
+        let mut items: Vec<(String, &GpuBuf<Bf16>)> = vec![
+            ("embed".into(), &self.embed.w),
+            ("lm_bias".into(), &self.lm_bias.w),
+        ];
+        if let Some(h) = &self.lm_head { items.push(("lm_head".into(), &h.w)); }
+        for (li, l) in self.layers.iter().enumerate() {
+            items.push((format!("l{li}.wqkv"), &l.wqkv.w));
+            items.push((format!("l{li}.wo"), &l.wo.w));
+            if let Some(w) = &l.w13 { items.push((format!("l{li}.w13"), &w.w)); }
+            if let Some(w) = &l.w2  { items.push((format!("l{li}.w2"), &w.w)); }
+        }
+        let mut f = File::create(path).unwrap();
+        f.write_all(b"TSKI").unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap();
+        f.write_all(&(items.len() as u32).to_le_bytes()).unwrap();
+        for (name, buf) in &items {
+            let nb = name.as_bytes();
+            f.write_all(&(nb.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(nb).unwrap();
+            f.write_all(&(buf.len as u64).to_le_bytes()).unwrap();
+            let mut host = vec![Bf16(0); buf.len];
+            buf.copy_to_host(&mut host);
+            let raw_u8 = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, buf.len * 2) };
+            f.write_all(raw_u8).unwrap();
+        }
+        println!("  [CIDI] Dumped {} tensors to {path}", items.len());
+    }
+
     fn zero_adam_grads(&self) {
         self.embed.g.zero();
         if let Some(h) = &self.lm_head { h.g.zero(); }
@@ -996,7 +1102,11 @@ impl Model {
                 } else {
                     tm_d2d(a.x_in.ptr as *mut c_void, x_in_ptr as *const c_void, (n_tok as usize) * cfg.d * 2);
                 }
-                tm_rmsnorm_fwd(a.x_in.ptr, l.n1.w.ptr, a.h_n1.ptr, a.n1_inv.ptr, n_tok, d);
+                if cfg.sota_arch {
+                    tm_rmsnorm_noparam_fwd(a.x_in.ptr, a.h_n1.ptr, a.n1_inv.ptr, n_tok, d);
+                } else {
+                    tm_rmsnorm_fwd(a.x_in.ptr, l.n1.w.ptr, a.h_n1.ptr, a.n1_inv.ptr, n_tok, d);
+                }
             }
             (a.h_n1.ptr, l.wqkv.w.ptr, a.qkv.ptr)
         };
@@ -1007,15 +1117,17 @@ impl Model {
         let a = &mut self.acts[act_idx];
         let l = &self.layers[li];
         let v_lam_ptr = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
+        let rope_base = if cfg.sota_arch { 100000.0f32 } else { 10000.0f32 };
+        let scale_mult = if cfg.sota_arch { 1.44f32 } else { 1.0f32 };
         unsafe {
             tm_qkv_rope_qknorm_vresid_fwd(
                 a.qkv.ptr, a.q.ptr, a.k.ptr, a.v.ptr, self.ws.v0.ptr, v_lam_ptr,
                 a.q_inv.ptr, a.k_inv.ptr,
                 cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
-                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32,
+                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32, rope_base,
             );
             tm_flash_attn_fwd(a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, a.lse.ptr,
-                              cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32);
+                              cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32, scale_mult);
         }
         let t_f_fa = if prof { unsafe { tm_sync(); } t_fa0.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
         // x_mid = x_in + attn_o @ wo^T
@@ -1026,7 +1138,11 @@ impl Model {
         self.gemm(0, 1, n_tok, d, d, 1.0, a_ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
         unsafe {
             tm_add_bf16(xin_ptr, self.ws.tmp1.ptr, xmid_ptr, (n_tok as i64) * (d as i64));
-            tm_rmsnorm_fwd(xmid_ptr, self.layers[li].n2.w.ptr, self.acts[act_idx].h_n2.ptr, self.acts[act_idx].n2_inv.ptr, n_tok, d);
+            if cfg.sota_arch {
+                tm_rmsnorm_noparam_fwd(xmid_ptr, self.acts[act_idx].h_n2.ptr, self.acts[act_idx].n2_inv.ptr, n_tok, d);
+            } else {
+                tm_rmsnorm_fwd(xmid_ptr, self.layers[li].n2.w.ptr, self.acts[act_idx].h_n2.ptr, self.acts[act_idx].n2_inv.ptr, n_tok, d);
+            }
         }
         let t_f_attn = if prof { unsafe { tm_sync(); } t_f0.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
         if prof {
@@ -1230,16 +1346,16 @@ impl Model {
             if cfg.relu2 {
                 // Recompute z_ff = relu2(gu) in shared ws.dz_ff -> dW2 = dx^T @ z_ff -> dz_ff = dx @ w2 -> dgu = relu2_bwd!
                 unsafe { tm_relu2_fwd(gu, self.ws.dz_ff.ptr, (n_tok as i64) * (d_ff as i64)); }
-                self.gemm(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, self.ws.dz_ff.ptr, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
+                self.gemm_bwd(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, self.ws.dz_ff.ptr, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w2.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
                 };
                 self.accum_muon_grad(mq, ms, n, is_first);
-                self.gemm(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
+                self.gemm_bwd(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
                 unsafe { tm_relu2_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, (n_tok as i64) * (d_ff as i64)); }
-                self.gemm(0, 0, n_tok, d, d_ff, 1.0, self.ws.dgu.ptr, d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
-                self.gemm(1, 0, d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+                self.gemm_bwd(0, 0, n_tok, d, d_ff, 1.0, self.ws.dgu.ptr, d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+                self.gemm_bwd(1, 0, d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w13.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1248,9 +1364,9 @@ impl Model {
             } else {
                 let zff = self.acts[act_idx].z_ff.ptr;
                 // dz_ff = dx @ w2  (w2 is [d, d_ff])
-                self.gemm(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
+                self.gemm_bwd(0, 0, n_tok, d_ff, d, 1.0, self.ws.dx.ptr, d, w2_ptr, d_ff, 0.0, self.ws.dz_ff.ptr, d_ff);
                 // dW2 = dx^T @ z_ff -> immediately fold into Muon m_q (zero persistent G!)
-                self.gemm(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, zff, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
+                self.gemm_bwd(1, 0, d, d_ff, n_tok, 1.0, self.ws.dx.ptr, d, zff, d_ff, 0.0, self.ws.dw_scratch.ptr, d_ff);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w2.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1259,9 +1375,9 @@ impl Model {
 
                 unsafe { tm_swiglu_bwd(self.ws.dz_ff.ptr, gu, self.ws.dgu.ptr, n_tok, d_ff); }
                 // d_hn2 = dgu @ w13
-                self.gemm(0, 0, n_tok, d, 2 * d_ff, 1.0, self.ws.dgu.ptr, 2 * d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+                self.gemm_bwd(0, 0, n_tok, d, 2 * d_ff, 1.0, self.ws.dgu.ptr, 2 * d_ff, w13_ptr, d, 0.0, self.ws.tmp1.ptr, d);
                 // dW13 = dgu^T @ h_n2 -> immediately fold into Muon m_q!
-                self.gemm(1, 0, 2 * d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, 2 * d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
+                self.gemm_bwd(1, 0, 2 * d_ff, d, n_tok, 1.0, self.ws.dgu.ptr, 2 * d_ff, hn2, d, 0.0, self.ws.dw_scratch.ptr, d);
                 let (mq, ms, n) = {
                     let p = self.layers[li].w13.as_ref().unwrap();
                     (p.m_q.ptr, p.m_s.ptr, p.numel())
@@ -1447,20 +1563,26 @@ impl Model {
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
-            tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_mid.ptr, l.n2.w.ptr, a.n2_inv.ptr, self.ws.dx.ptr, l.n2.g.ptr, n_tok, d, 1);
+            if cfg.sota_arch {
+                tm_rmsnorm_noparam_bwd(self.ws.tmp1.ptr, a.x_mid.ptr, a.n2_inv.ptr, self.ws.dx.ptr, n_tok, d, 1);
+            } else {
+                tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_mid.ptr, l.n2.w.ptr, a.n2_inv.ptr, self.ws.dx.ptr, l.n2.g.ptr, n_tok, d, 1);
+            }
         }
 
         // Attention backward:
         // d_attn_o = dx @ wo
         let wo_ptr = self.layers[li].wo.w.ptr;
         let attn_o = self.acts[act_idx].attn_o.ptr;
-        self.gemm(0, 0, n_tok, d, d, 1.0, self.ws.dx.ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+        self.gemm_bwd(0, 0, n_tok, d, d, 1.0, self.ws.dx.ptr, d, wo_ptr, d, 0.0, self.ws.tmp1.ptr, d);
         // dWo = dx^T @ attn_o -> fold into Muon m_q!
-        self.gemm(1, 0, d, d, n_tok, 1.0, self.ws.dx.ptr, d, attn_o, d, 0.0, self.ws.dw_scratch.ptr, d);
+        self.gemm_bwd(1, 0, d, d, n_tok, 1.0, self.ws.dx.ptr, d, attn_o, d, 0.0, self.ws.dw_scratch.ptr, d);
         let (mq, ms, n) = { let p = &self.layers[li].wo; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
         self.accum_muon_grad(mq, ms, n, is_first);
 
         let t_bfa0 = if prof { unsafe { tm_sync(); } Instant::now() } else { t_b0 };
+        let rope_base = if cfg.sota_arch { 100000.0f32 } else { 10000.0f32 };
+        let scale_mult = if cfg.sota_arch { 1.44f32 } else { 1.0f32 };
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
@@ -1468,7 +1590,7 @@ impl Model {
                 a.q.ptr, a.k.ptr, a.v.ptr, a.attn_o.ptr, self.ws.tmp1.ptr,
                 a.lse.ptr, self.ws.attn_d_tmp.ptr,
                 self.ws.dq.ptr, self.ws.dk.ptr, self.ws.dv.ptr,
-                cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
+                cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32, scale_mult,
             );
             let v_lam_w = l.v_lam.as_ref().map(|p| p.w.ptr as *const Bf16).unwrap_or(std::ptr::null());
             let v_lam_g = l.v_lam.as_ref().map(|p| p.g.ptr).unwrap_or(std::ptr::null_mut());
@@ -1478,16 +1600,16 @@ impl Model {
                 a.q_inv.ptr, a.k_inv.ptr,
                 self.ws.dqkv.ptr, self.ws.dv0_acc.ptr, v_lam_g,
                 cfg.mb as i32, cfg.h as i32, cfg.seq_len as i32, cfg.hd as i32,
-                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32,
+                if li == 0 { 1 } else { 0 }, cfg.qk_norm as i32, cfg.v_resid as i32, rope_base,
             );
         }
         let t_b_fa = if prof { unsafe { tm_sync(); } t_bfa0.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
         // d_hn1 = dqkv @ wqkv
         let wqkv_ptr = self.layers[li].wqkv.w.ptr;
         let hn1 = self.acts[act_idx].h_n1.ptr;
-        self.gemm(0, 0, n_tok, d, 3 * d, 1.0, self.ws.dqkv.ptr, 3 * d, wqkv_ptr, d, 0.0, self.ws.tmp1.ptr, d);
+        self.gemm_bwd(0, 0, n_tok, d, 3 * d, 1.0, self.ws.dqkv.ptr, 3 * d, wqkv_ptr, d, 0.0, self.ws.tmp1.ptr, d);
         // dWqkv = dqkv^T @ h_n1 -> fold into Muon m_q!
-        self.gemm(1, 0, 3 * d, d, n_tok, 1.0, self.ws.dqkv.ptr, 3 * d, hn1, d, 0.0, self.ws.dw_scratch.ptr, d);
+        self.gemm_bwd(1, 0, 3 * d, d, n_tok, 1.0, self.ws.dqkv.ptr, 3 * d, hn1, d, 0.0, self.ws.dw_scratch.ptr, d);
         let (mq, ms, n) = { let p = &self.layers[li].wqkv; (p.m_q.ptr, p.m_s.ptr, p.numel()) };
         self.accum_muon_grad(mq, ms, n, is_first);
         if prof {
@@ -1501,8 +1623,8 @@ impl Model {
         unsafe {
             let a = &self.acts[act_idx];
             let l = &self.layers[li];
-            tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_in.ptr, l.n1.w.ptr, a.n1_inv.ptr, self.ws.dx.ptr, l.n1.g.ptr, n_tok, d, 1);
             if cfg.sota_arch {
+                tm_rmsnorm_noparam_bwd(self.ws.tmp1.ptr, a.x_in.ptr, a.n1_inv.ptr, self.ws.dx.ptr, n_tok, d, 1);
                 tm_resid_x0_bwd(
                     self.ws.dx.ptr, a.x_in.ptr,
                     self.ws.x0.as_ref().unwrap().ptr, self.ws.dx0_acc.as_ref().unwrap().ptr,
@@ -1510,6 +1632,8 @@ impl Model {
                     l.resid_lam.as_ref().unwrap().g.ptr, l.x0_lam.as_ref().unwrap().g.ptr,
                     (n_tok as i64) * (d as i64),
                 );
+            } else {
+                tm_rmsnorm_bwd(self.ws.tmp1.ptr, a.x_in.ptr, l.n1.w.ptr, a.n1_inv.ptr, self.ws.dx.ptr, l.n1.g.ptr, n_tok, d, 1);
             }
         }
     }
@@ -1566,14 +1690,16 @@ impl Model {
                     self.ws.x_cur.ptr, self.ws.x_backout.as_ref().unwrap().ptr,
                     self.backout_lam.as_ref().unwrap().w.ptr, (n_tok * d) as i64,
                 );
+                tm_rmsnorm_noparam_fwd(self.ws.x_cur.ptr, self.ws.h_final.ptr, self.ws.norm_f_inv.ptr, n_tok as i32, d as i32);
+            } else {
+                tm_rmsnorm_fwd(self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.h_final.ptr, self.ws.norm_f_inv.ptr, n_tok as i32, d as i32);
             }
-            tm_rmsnorm_fwd(self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.h_final.ptr, self.ws.norm_f_inv.ptr, n_tok as i32, d as i32);
             if prof { tm_sync(); }
         }
         let dt_fwd = tp0.elapsed().as_secs_f64() * 1e3;
         let tp1 = Instant::now();
 
-        // Single-pass Chunked Linear-CE!
+        // Single-pass Chunked Linear-CE (keep lm_head in BF16 under sota_arch so logits never suffer FP8 E4M3 noise!)
         if bi == 0 || !do_bwd { self.ws.loss_sum.zero(); }
         let inv_scale = 1.0f32 / ((n_tok * cfg.grad_accum) as f32);
         let lm_w = self.lm_head.as_ref().map(|p| p.w.ptr).unwrap_or(self.embed.w.ptr);
@@ -1581,26 +1707,46 @@ impl Model {
         let mut s = 0usize;
         while s < n_tok {
             let c = (n_tok - s).min(self.ws.ce_chunk);
-            self.gemm(
-                0, 1, c as i32, cfg.vocab as i32, d as i32, 1.0,
-                unsafe { self.ws.h_final.ptr.add(s * d) }, d as i32,
-                lm_w, d as i32, 0.0, self.ws.ce_logits.ptr, cfg.vocab as i32,
-            );
+            if cfg.sota_arch {
+                unsafe {
+                    assert_eq!(tm_gemm_bf16(
+                        0, 1, c as i32, cfg.vocab as i32, d as i32, 1.0,
+                        self.ws.h_final.ptr.add(s * d), d as i32,
+                        lm_w, d as i32, 0.0, self.ws.ce_logits.ptr, cfg.vocab as i32,
+                    ), 0);
+                }
+            } else {
+                self.gemm(
+                    0, 1, c as i32, cfg.vocab as i32, d as i32, 1.0,
+                    unsafe { self.ws.h_final.ptr.add(s * d) }, d as i32,
+                    lm_w, d as i32, 0.0, self.ws.ce_logits.ptr, cfg.vocab as i32,
+                );
+            }
             unsafe {
-                let bias_w = if cfg.sota_arch { std::ptr::null() } else { self.lm_bias.w.ptr as *const Bf16 };
-                let bias_g = if do_bwd && !cfg.sota_arch { self.lm_bias.g.ptr } else { std::ptr::null_mut() };
+                let bias_w = if cfg.use_lm_bias { self.lm_bias.w.ptr as *const Bf16 } else { std::ptr::null() };
+                let bias_g = if do_bwd && cfg.use_lm_bias { self.lm_bias.g.ptr } else { std::ptr::null_mut() };
                 tm_ce_chunk_inplace(
                     self.ws.ce_logits.ptr, bias_w, self.ws.ids_y.ptr.add(s),
                     bias_g, self.ws.loss_sum.ptr, c as i32, cfg.vocab as i32, inv_scale, cfg.softcap, do_bwd as i32,
                 );
             }
             if do_bwd {
-                // d_h_final[s..s+c] = dlogits @ lm_w
-                self.gemm(
-                    0, 0, c as i32, d as i32, cfg.vocab as i32, 1.0,
-                    self.ws.ce_logits.ptr, cfg.vocab as i32, lm_w, d as i32,
-                    0.0, unsafe { self.ws.tmp1.ptr.add(s * d) }, d as i32,
-                );
+                // d_h_final[s..s+c] = dlogits @ lm_w (BF16 under sota_arch!)
+                if cfg.sota_arch {
+                    unsafe {
+                        assert_eq!(tm_gemm_bf16(
+                            0, 0, c as i32, d as i32, cfg.vocab as i32, 1.0,
+                            self.ws.ce_logits.ptr, cfg.vocab as i32, lm_w, d as i32,
+                            0.0, self.ws.tmp1.ptr.add(s * d), d as i32,
+                        ), 0);
+                    }
+                } else {
+                    self.gemm(
+                        0, 0, c as i32, d as i32, cfg.vocab as i32, 1.0,
+                        self.ws.ce_logits.ptr, cfg.vocab as i32, lm_w, d as i32,
+                        0.0, unsafe { self.ws.tmp1.ptr.add(s * d) }, d as i32,
+                    );
+                }
                 // d_lm_w += dlogits^T @ h_final[s..s+c]  (accumulate into f32 lm_g)
                 unsafe {
                     tm_gemm_bf16_to_f32(
@@ -1621,17 +1767,22 @@ impl Model {
             self.ws.dv0_acc.zero();
             if let Some(dx0) = &self.ws.dx0_acc { dx0.zero(); }
             unsafe {
-                tm_rmsnorm_bwd(
-                    self.ws.tmp1.ptr, self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.norm_f_inv.ptr,
-                    self.ws.dx.ptr, self.norm_f.g.ptr, n_tok as i32, d as i32, 0,
-                );
                 if cfg.sota_arch {
+                    tm_rmsnorm_noparam_bwd(
+                        self.ws.tmp1.ptr, self.ws.x_cur.ptr, self.ws.norm_f_inv.ptr,
+                        self.ws.dx.ptr, n_tok as i32, d as i32, 0,
+                    );
                     tm_backout_bwd(
                         self.ws.dx.ptr, self.ws.x_backout.as_ref().unwrap().ptr,
                         self.backout_lam.as_ref().unwrap().w.ptr,
                         self.ws.dx_backout.as_ref().unwrap().ptr,
                         self.backout_lam.as_ref().unwrap().g.ptr,
                         (n_tok * d) as i64,
+                    );
+                } else {
+                    tm_rmsnorm_bwd(
+                        self.ws.tmp1.ptr, self.ws.x_cur.ptr, self.norm_f.w.ptr, self.ws.norm_f_inv.ptr,
+                        self.ws.dx.ptr, self.norm_f.g.ptr, n_tok as i32, d as i32, 0,
                     );
                 }
             }
@@ -1656,7 +1807,7 @@ impl Model {
                     );
                     tm_rmsnorm_noparam_bwd(
                         self.ws.tmp1.ptr, self.ws.embed_pre.as_ref().unwrap().ptr,
-                        self.ws.embed_inv.as_ref().unwrap().ptr, self.ws.dx.ptr, n_tok as i32, d as i32,
+                        self.ws.embed_inv.as_ref().unwrap().ptr, self.ws.dx.ptr, n_tok as i32, d as i32, 0,
                     );
                 }
                 tm_embed_bwd(self.ws.ids_x.ptr, self.ws.dx.ptr, self.embed.g.ptr, n_tok as i32, d as i32);
@@ -1686,7 +1837,12 @@ impl Model {
         let n_sub = chunks * slice_elems;
         let slot = self.adam_step % ddiv;
         let slice_off = slot * slice_elems;
-        let rms = 0.2f32 * (m_full.max(cols) as f32).sqrt();
+        let rms = if self.cfg.sota_arch {
+            // Exact uP aspect-ratio Muon scaling: sqrt(max(1, rows/cols)) -> RMS(dW) ~ 1/sqrt(fan_in) for both tall & wide!
+            0.2f32 * (self.cfg.d as f32).sqrt() * ((m_full as f32 / cols as f32).max(1.0)).sqrt()
+        } else {
+            0.2f32 * (m_full.max(cols) as f32).sqrt()
+        };
         let mm = r_sub.min(cols) * r_sub.min(cols);
         let by_u = (self.ws.ns_max_elems / n_sub).max(1);
         let by_a = (self.ws.ns_a.len / (chunks * mm).max(1)).max(1);
@@ -2143,8 +2299,8 @@ fn run_self_tests() {
         vg.copy_from_host(&to_bf(&vh));
         dog.copy_from_host(&to_bf(&doh));
         unsafe {
-            tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32);
-            tm_flash_attn_bwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, dog.ptr, lse.ptr, dtmp.ptr, dqg.ptr, dkg.ptr, dvg.ptr, b as i32, h as i32, t as i32, hd as i32);
+            tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32, 1.0);
+            tm_flash_attn_bwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, dog.ptr, lse.ptr, dtmp.ptr, dqg.ptr, dkg.ptr, dvg.ptr, b as i32, h as i32, t as i32, hd as i32, 1.0);
         }
         let mut dq_h = vec![Bf16(0); tot];
         dqg.copy_to_host(&mut dq_h);
@@ -2152,7 +2308,7 @@ fn run_self_tests() {
         let eps = 0.1f32;
         let eval_loss = |qv: &[f32]| -> f64 {
             qg.copy_from_host(&to_bf(qv));
-            unsafe { tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32); }
+            unsafe { tm_flash_attn_fwd(qg.ptr, kg.ptr, vg.ptr, og.ptr, lse.ptr, b as i32, h as i32, t as i32, hd as i32, 1.0); }
             let mut oh = vec![Bf16(0); tot];
             og.copy_to_host(&mut oh);
             oh.iter().zip(doh.iter()).map(|(o, &d)| (o.to_f32() as f64) * (d as f64)).sum()
@@ -2348,9 +2504,9 @@ fn main() {
             "--mb" => { i += 1; ov_mb = Some(args[i].parse().unwrap()); }
             "--grad-accum" => { i += 1; ov_ga = Some(args[i].parse().unwrap()); }
             "--dion-div" => { i += 1; /* handled below */ }
-            "--muon-lr-scale" | "--embed-lr" | "--head-lr" | "--warmup" | "--muon-wd" | "--init-gamma" => { i += 1; /* handled below */ }
+            "--muon-lr-scale" | "--embed-lr" | "--head-lr" | "--warmup" | "--muon-wd" | "--init-gamma" | "--load-init" | "--dump-init" => { i += 1; /* handled below */ }
             "--ckpt-layers" => { i += 1; /* handled below */ }
-            "--cache-fp8-wt" | "--auto-vram" | "--sota" | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--no-sota-arch" | "--no-relu2" => { /* handled below */ }
+            "--cache-fp8-wt" | "--auto-vram" | "--sota" | "--wsd" | "--no-normuon" | "--no-grad-clip" | "--no-sota-arch" | "--no-relu2" | "--use-lm-bias" => { /* handled below */ }
             other => panic!("Unknown arg: {other}"),
         }
         i += 1;
@@ -2380,12 +2536,14 @@ fn main() {
         cfg.muon_wd = 0.07;
         cfg.sota_arch = true;
         cfg.softcap = 15.0;
+        cfg.use_lm_bias = false;
         if cfg.n_experts == 0 {
             cfg.relu2 = true;
             cfg.d_ff = 4 * cfg.d;
         }
     }
-    if args.iter().any(|a| a == "--no-sota-arch") { cfg.sota_arch = false; cfg.softcap = 0.0; }
+    if args.iter().any(|a| a == "--use-lm-bias") { cfg.use_lm_bias = true; }
+    if args.iter().any(|a| a == "--no-sota-arch") { cfg.sota_arch = false; cfg.softcap = 0.0; cfg.use_lm_bias = true; }
     if args.iter().any(|a| a == "--no-relu2") {
         if cfg.relu2 {
             cfg.relu2 = false;
@@ -2416,6 +2574,12 @@ fn main() {
     if let Some(pos) = args.iter().position(|a| a == "--init-gamma") {
         cfg.init_gamma = Some(args[pos + 1].parse().unwrap());
     }
+    if let Some(pos) = args.iter().position(|a| a == "--load-init") {
+        cfg.load_init = Some(args[pos + 1].clone());
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--dump-init") {
+        cfg.dump_init = Some(args[pos + 1].clone());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--ckpt-layers") {
         let k: usize = args[pos + 1].parse().unwrap();
         cfg.ckpt_layers = Some(k);
@@ -2435,6 +2599,13 @@ fn main() {
     unsafe { assert_eq!(tm_init(fp8_mb), 0); }
 
     let mut model = Model::new(cfg.clone(), synth);
+    if let Some(ref dump_path) = cfg.dump_init {
+        model.dump_init_bin(dump_path);
+        return;
+    }
+    if let Some(ref init_path) = cfg.load_init {
+        model.load_init_bin(init_path);
+    }
     model.print_memory_summary();
 
     let n_tok = cfg.mb * cfg.seq_len;
@@ -2530,18 +2701,18 @@ fn main() {
             base_wd
         };
         if cfg.use_wsd {
-            // Momentum warmup 0.85 -> 0.95 (first 300 steps), warmdown 0.95 -> 0.90 over last 65%
+            // Momentum warmup 0.85 -> 0.97 (first 400 steps), warmdown 0.97 -> 0.90 over last 65% (matches nanochat!)
             let it = step - 1;
             let wd_iters = ((0.65 * cfg.steps as f64).round() as usize).max(1);
             let wd_start = cfg.steps.saturating_sub(wd_iters);
-            model.cfg.muon_beta = if it < 300 {
-                let f = it as f32 / 300.0;
-                (1.0 - f) * 0.85 + f * 0.95
+            model.cfg.muon_beta = if it < 400 {
+                let f = it as f32 / 400.0;
+                (1.0 - f) * 0.85 + f * 0.97
             } else if it >= wd_start {
                 let f = (it - wd_start) as f32 / wd_iters as f32;
-                (1.0 - f) * 0.95 + f * 0.90
+                (1.0 - f) * 0.97 + f * 0.90
             } else {
-                0.95
+                0.97
             };
         }
 

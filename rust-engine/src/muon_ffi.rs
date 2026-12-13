@@ -44,6 +44,11 @@ extern "C" {
         alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
         beta: f32, c: *mut Bf16, ldc: i32,
     ) -> i32;
+    pub fn tm_gemm_fp8_e5m2_bf16(
+        trans_a: i32, trans_b: i32, m: i32, n: i32, k: i32,
+        alpha: f32, a: *const Bf16, lda: i32, b: *const Bf16, ldb: i32,
+        beta: f32, c: *mut Bf16, ldc: i32,
+    ) -> i32;
     pub fn tm_gemm_bf16_x_fp8w(
         w_trans: i32, m: i32, n: i32, k: i32,
         alpha: f32, a_bf16: *const Bf16,
@@ -120,7 +125,7 @@ extern "C" {
         qkv: *const Bf16, q: *mut Bf16, k: *mut Bf16, v: *mut Bf16,
         v0_buf: *mut Bf16, v_lam_ptr: *const Bf16,
         q_inv_rms: *mut f32, k_inv_rms: *mut f32,
-        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32,
+        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
     );
     pub fn tm_qkv_rope_qknorm_vresid_bwd(
         dq: *const Bf16, dk: *const Bf16, dv: *const Bf16,
@@ -128,25 +133,25 @@ extern "C" {
         qkv_in: *const Bf16, v0_buf: *const Bf16, v_lam_ptr: *const Bf16,
         q_inv_rms: *const f32, k_inv_rms: *const f32,
         dqkv_out: *mut Bf16, dv0_acc: *mut f32, dv_lam_acc: *mut f32,
-        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32,
+        b: i32, h: i32, t: i32, hd: i32, is_layer0: i32, use_qknorm: i32, use_vresid: i32, rope_base: f32,
     );
     pub fn tm_flash_attn_fwd(
         q: *const Bf16, k: *const Bf16, v: *const Bf16,
-        o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, t: i32, hd: i32,
+        o_btd: *mut Bf16, lse: *mut f32, b: i32, h: i32, t: i32, hd: i32, scale_mult: f32,
     );
     pub fn tm_flash_attn_bwd(
         q: *const Bf16, k: *const Bf16, v: *const Bf16,
         o_btd: *const Bf16, do_btd: *const Bf16,
         lse: *const f32, d_tmp: *mut f32,
         dq: *mut Bf16, dk: *mut Bf16, dv: *mut Bf16,
-        b: i32, h: i32, t: i32, hd: i32,
+        b: i32, h: i32, t: i32, hd: i32, scale_mult: f32,
     );
     pub fn tm_swiglu_fwd(gu: *const Bf16, z: *mut Bf16, n: i32, d_ff: i32);
     pub fn tm_swiglu_bwd(dz: *const Bf16, gu: *const Bf16, dgu: *mut Bf16, n: i32, d_ff: i32);
     pub fn tm_relu2_fwd(u: *const Bf16, z: *mut Bf16, n: i64);
     pub fn tm_relu2_bwd(dz: *const Bf16, u: *const Bf16, du: *mut Bf16, n: i64);
     pub fn tm_rmsnorm_noparam_fwd(x: *const Bf16, y: *mut Bf16, inv_rms: *mut f32, n: i32, d: i32);
-    pub fn tm_rmsnorm_noparam_bwd(dy: *const Bf16, x: *const Bf16, inv_rms: *const f32, dx_out: *mut Bf16, n: i32, d: i32);
+    pub fn tm_rmsnorm_noparam_bwd(dy: *const Bf16, x: *const Bf16, inv_rms: *const f32, dx_out: *mut Bf16, n: i32, d: i32, add_to_dx: i32);
     pub fn tm_smear_fwd(
         x_in: *const Bf16, w24: *const Bf16, lam_p: *const Bf16,
         x_out: *mut Bf16, gate_sig: *mut f32, b: i32, t: i32, d: i32,
