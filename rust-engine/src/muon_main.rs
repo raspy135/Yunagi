@@ -1656,6 +1656,47 @@ impl Model {
                         "w2" => &l.w2.as_ref().expect("no dense w2").w,
                         "sh_w13" => &l.sh_w13.as_ref().expect("no sh_w13").w,
                         "sh_w2" => &l.sh_w2.as_ref().expect("no sh_w2").w,
+                        "router" => &l.router.as_ref().expect("no router").w,
+                        "expert_bias" => {
+                            let eb = l.expert_bias.as_ref().expect("no expert_bias");
+                            assert_eq!(eb.len, nel, "Shape mismatch for '{name}'");
+                            let hf: Vec<f32> = raw.iter().map(|b| b.to_f32()).collect();
+                            eb.copy_from_host(&hf);
+                            loaded += 1;
+                            continue;
+                        }
+                        "exp_up" | "exp_down" => {
+                            let ep = if w_str == "exp_up" {
+                                l.exp_up.as_ref().expect("no exp_up")
+                            } else {
+                                l.exp_down.as_ref().expect("no exp_down")
+                            };
+                            assert_eq!(ep.numel(), nel, "Shape mismatch for '{name}': model={}, file={nel}", ep.numel());
+                            match &ep.weights {
+                                ExpertWeights::Bf16(b) => b.copy_from_host(&raw),
+                                ExpertWeights::Fp8 { w, scales, .. } => {
+                                    let e_elems = ep.rows_per_exp * ep.cols_per_exp;
+                                    let batch_e = (16_000_000usize / e_elems).clamp(1, ep.n_experts);
+                                    let tmp_bf = GpuBuf::<Bf16>::alloc(batch_e * e_elems);
+                                    let mut e0 = 0;
+                                    while e0 < ep.n_experts {
+                                        let ne = (ep.n_experts - e0).min(batch_e);
+                                        let sl = &raw[e0 * e_elems..(e0 + ne) * e_elems];
+                                        unsafe {
+                                            tm_h2d(tmp_bf.ptr as *mut c_void, sl.as_ptr() as *const c_void, sl.len() * 2);
+                                            tm_init_fp8_experts_from_bf16(
+                                                tmp_bf.ptr, w.ptr.add(e0 * e_elems), scales.ptr.add(e0),
+                                                self.ws.tmp_amax.ptr, ne as i32, e_elems as i64,
+                                            );
+                                        }
+                                        e0 += ne;
+                                    }
+                                    ep.refresh_wt_cache();
+                                }
+                            }
+                            loaded += 1;
+                            continue;
+                        }
                         "v_lam" => &l.v_lam.as_ref().expect("no v_lam").w,
                         "v_gate" => &l.v_gate.as_ref().expect("no v_gate").w,
                         "k_sconv" => &l.k_sconv.as_ref().expect("no k_sconv").w,
@@ -1746,6 +1787,7 @@ impl Model {
             if let Some(w) = &l.w2  { items.push((format!("l{li}.w2"), &w.w)); }
             if let Some(w) = &l.sh_w13 { items.push((format!("l{li}.sh_w13"), &w.w)); }
             if let Some(w) = &l.sh_w2  { items.push((format!("l{li}.sh_w2"), &w.w)); }
+            if let Some(p) = &l.router { items.push((format!("l{li}.router"), &p.w)); }
             if let Some(p) = &l.v_lam { items.push((format!("l{li}.v_lam"), &p.w)); }
             if let Some(p) = &l.v_gate { items.push((format!("l{li}.v_gate"), &p.w)); }
             if let Some(p) = &l.k_sconv { items.push((format!("l{li}.k_sconv"), &p.w)); }
@@ -1762,32 +1804,82 @@ impl Model {
             items.push((format!("l{li}.eng_wv"), &em.wv.w));
             items.push((format!("l{li}.eng_wconv"), &em.w_conv.w));
         }
-        let total_tensors = items.len() + self.engrams.len();
+        let n_moe_extra: usize = self.layers.iter().map(|l| {
+            (l.expert_bias.is_some() as usize) + (l.exp_up.is_some() as usize) + (l.exp_down.is_some() as usize)
+        }).sum();
+        let total_tensors = items.len() + n_moe_extra + self.engrams.len();
         let mut f = File::create(path).unwrap_or_else(|e| panic!("Failed to create checkpoint '{path}': {e}"));
         f.write_all(b"TSKI").unwrap();
         f.write_all(&1u32.to_le_bytes()).unwrap();
         f.write_all(&(total_tensors as u32).to_le_bytes()).unwrap();
-        for (name, buf) in &items {
+        let mut write_bf16_slice = |name: &str, host: &[Bf16]| {
             let nb = name.as_bytes();
             f.write_all(&(nb.len() as u32).to_le_bytes()).unwrap();
             f.write_all(nb).unwrap();
-            f.write_all(&(buf.len as u64).to_le_bytes()).unwrap();
+            f.write_all(&(host.len() as u64).to_le_bytes()).unwrap();
+            let raw_u8 = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, host.len() * 2) };
+            f.write_all(raw_u8).unwrap();
+        };
+        for (name, buf) in &items {
             let mut host = vec![Bf16(0); buf.len];
             buf.copy_to_host(&mut host);
-            let raw_u8 = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, buf.len * 2) };
-            f.write_all(raw_u8).unwrap();
+            write_bf16_slice(name, &host);
+        }
+        let fp8_e4m3_to_f32 = |b: u8| -> f32 {
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((b >> 3) & 0x0F) as i32;
+            let man = (b & 0x07) as f32;
+            if exp == 0 {
+                sign * (man / 8.0) * 2.0f32.powi(-6)
+            } else if exp == 15 && (b & 0x07) == 7 {
+                0.0
+            } else {
+                sign * (1.0 + man / 8.0) * 2.0f32.powi(exp - 7)
+            }
+        };
+        for (li, l) in self.layers.iter().enumerate() {
+            if let Some(eb) = &l.expert_bias {
+                let mut hf = vec![0.0f32; eb.len];
+                eb.copy_to_host(&mut hf);
+                let hb: Vec<Bf16> = hf.iter().map(|&v| Bf16::from_f32(v)).collect();
+                write_bf16_slice(&format!("l{li}.expert_bias"), &hb);
+            }
+            for (tag, ep_opt) in [("exp_up", &l.exp_up), ("exp_down", &l.exp_down)] {
+                if let Some(ep) = ep_opt {
+                    let nel = ep.numel();
+                    let host: Vec<Bf16> = match &ep.weights {
+                        ExpertWeights::Bf16(b) => {
+                            let mut h = vec![Bf16(0); nel];
+                            b.copy_to_host(&mut h);
+                            h
+                        }
+                        ExpertWeights::Fp8 { w, scales, .. } => {
+                            let mut hw = vec![0u8; nel];
+                            let mut hs = vec![0.0f32; ep.n_experts];
+                            w.copy_to_host(&mut hw);
+                            scales.copy_to_host(&mut hs);
+                            let e_elems = ep.rows_per_exp * ep.cols_per_exp;
+                            let mut h = vec![Bf16(0); nel];
+                            for e in 0..ep.n_experts {
+                                let sc = hs[e];
+                                let base = e * e_elems;
+                                for j in 0..e_elems {
+                                    h[base + j] = Bf16::from_f32(fp8_e4m3_to_f32(hw[base + j]) * sc);
+                                }
+                            }
+                            h
+                        }
+                    };
+                    write_bf16_slice(&format!("l{li}.{tag}"), &host);
+                }
+            }
         }
         for em in &self.engrams {
             let name = format!("l{}.eng_table", em.layer_idx);
-            let nb = name.as_bytes();
             let nel = em.table_params();
-            f.write_all(&(nb.len() as u32).to_le_bytes()).unwrap();
-            f.write_all(nb).unwrap();
-            f.write_all(&(nel as u64).to_le_bytes()).unwrap();
             let mut host = vec![Bf16(0); nel];
             em.copy_table_to_host(&mut host);
-            let raw_u8 = unsafe { std::slice::from_raw_parts(host.as_ptr() as *const u8, nel * 2) };
-            f.write_all(raw_u8).unwrap();
+            write_bf16_slice(&name, &host);
         }
         println!("  [CKPT] Saved {total_tensors} tensors (incl. {} Engram table(s)) to {path}", self.engrams.len());
     }

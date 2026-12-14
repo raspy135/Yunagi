@@ -187,6 +187,7 @@ def load_yunagi_conf(path: str) -> dict:
 # ============================================================================
 def load_yunagi_weights(path: str) -> dict[str, torch.Tensor]:
     tensors: dict[str, torch.Tensor] = {}
+    raw_entries: dict[str, bytes] = {}
     with open(path, "rb") as f:
         magic = f.read(4)
         if magic == b"TSKI":
@@ -205,19 +206,43 @@ def load_yunagi_weights(path: str) -> dict[str, torch.Tensor]:
                 (nlen,) = struct.unpack("<I", f.read(4))
                 name = f.read(nlen).decode("utf-8")
                 (nbytes,) = struct.unpack("<Q", f.read(8))
-                # Only extract weight entries (.w or .eng_w), skip optimizer m/v/step buffers
-                if name.endswith(".w") or name.endswith(".eng_w"):
-                    raw = np.frombuffer(f.read(nbytes), dtype=np.uint16).copy()
-                    t = torch.from_numpy(raw).view(torch.bfloat16)
-                    if name.endswith(".eng_w"):
-                        tensors[name[:-6] + ".eng_table"] = t
-                    else:
-                        tensors[name[:-2]] = t
+                # Extract weights (.w, .eng_w), FP8 expert scales (.sc), and MoE expert_bias; skip optimizer states
+                if name.endswith(".w") or name.endswith(".eng_w") or name.endswith(".sc") or name.endswith(".expert_bias"):
+                    raw_entries[name] = f.read(nbytes)
                 else:
                     f.seek(nbytes, os.SEEK_CUR)
+            for name, buf in raw_entries.items():
+                if name.endswith(".sc"):
+                    arr = np.frombuffer(buf, dtype=np.float32).copy()
+                    tensors[name] = torch.from_numpy(arr)
+                elif name.endswith(".expert_bias"):
+                    arr = np.frombuffer(buf, dtype=np.float32).copy()
+                    tensors[name] = torch.from_numpy(arr)
+                elif name.endswith(".eng_w"):
+                    arr = np.frombuffer(buf, dtype=np.uint16).copy()
+                    tensors[name[:-6] + ".eng_table"] = torch.from_numpy(arr).view(torch.bfloat16)
+                elif name.endswith(".w"):
+                    base = name[:-2]
+                    if (base + ".sc") in raw_entries:
+                        # Native FP8 E4M3FN MoE expert weight!
+                        arr = np.frombuffer(buf, dtype=np.uint8).copy()
+                        tensors[base] = torch.from_numpy(arr).view(torch.float8_e4m3fn)
+                    else:
+                        arr = np.frombuffer(buf, dtype=np.uint16).copy()
+                        tensors[base] = torch.from_numpy(arr).view(torch.bfloat16)
         else:
             raise ValueError(f"Unrecognized Yunagi checkpoint magic: {magic!r} (expected TSKI or TSK2)")
     return tensors
+
+
+def quantize_fp8_e4m3_per_expert(w_3d_bf16: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [E, R, C] BF16 experts -> (float8_e4m3fn [E, R, C], float32 [E] scale_inv)."""
+    e_cnt = w_3d_bf16.shape[0]
+    w_f32 = w_3d_bf16.float()
+    amax = w_f32.abs().amax(dim=(1, 2))
+    scale_inv = (amax / FP8_MAX).clamp(min=1e-12)
+    q = (w_f32 / scale_inv.view(e_cnt, 1, 1)).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    return q.contiguous(), scale_inv.to(torch.float32).contiguous()
 
 
 # ============================================================================
@@ -253,6 +278,10 @@ class YunagiConfig(PretrainedConfig):
         num_attention_heads: int = 12,
         head_dim: int = 64,
         intermediate_size: int = 3072,
+        num_experts: int = 0,
+        num_experts_per_tok: int = 0,
+        moe_intermediate_size: int = 0,
+        shared_intermediate_size: int = 0,
         max_position_embeddings: int = 2048,
         tie_word_embeddings: bool = False,
         rms_norm_eps: float = 1e-6,
@@ -271,6 +300,7 @@ class YunagiConfig(PretrainedConfig):
         engram_params: int = 150_000_000,
         engram_heads: int = 4,
         engram_dhead: int = 64,
+        engram_primes=None,
         engram_seed: int = 12345,
         engram_conv_kernel: int = 4,
         engram_conv_dilation: int = 3,
@@ -286,6 +316,10 @@ class YunagiConfig(PretrainedConfig):
         self.num_attention_heads = num_attention_heads
         self.head_dim = head_dim
         self.intermediate_size = intermediate_size
+        self.num_experts = num_experts
+        self.num_experts_per_tok = num_experts_per_tok
+        self.moe_intermediate_size = moe_intermediate_size
+        self.shared_intermediate_size = shared_intermediate_size
         self.max_position_embeddings = max_position_embeddings
         self.rms_norm_eps = rms_norm_eps
         self.rope_theta = rope_theta
@@ -303,6 +337,7 @@ class YunagiConfig(PretrainedConfig):
         self.engram_params = engram_params
         self.engram_heads = engram_heads
         self.engram_dhead = engram_dhead
+        self.engram_primes = list(engram_primes) if engram_primes is not None else None
         self.engram_seed = engram_seed
         self.engram_conv_kernel = engram_conv_kernel
         self.engram_conv_dilation = engram_conv_dilation
@@ -364,7 +399,7 @@ def _next_distinct_prime(n: int, used: set) -> int:
         n += 2
 
 
-def _build_engram_heads(layer_idx: int, target_params: int, heads_per_order: int, d_head: int, seed: int):
+def _build_engram_heads(layer_idx: int, target_params: int, heads_per_order: int, d_head: int, seed: int, primes_override=None):
     total_heads = 2 * heads_per_order
     target_rows = max(target_params // d_head, total_heads * 1024)
     bi_rows_each = max((target_rows * 2) // (5 * heads_per_order), 1024)
@@ -373,11 +408,16 @@ def _build_engram_heads(layer_idx: int, target_params: int, heads_per_order: int
     heads = []
     row_offset = 0
     hseed = _splitmix64(seed ^ (((layer_idx + 1) * 0x517CC1B727220A95) & MASK64))
+    hi_idx = 0
     for order_idx in range(2):
         order = order_idx + 2
         want = bi_rows_each if order == 2 else tri_rows_each
         for _ in range(heads_per_order):
-            p = _next_distinct_prime(want, used)
+            if primes_override is not None and len(primes_override) == total_heads:
+                p = int(primes_override[hi_idx])
+            else:
+                p = _next_distinct_prime(want, used)
+            hi_idx += 1
             used.add(p)
             hseed = _splitmix64(hseed)
             m0 = _splitmix64(hseed) | 1
@@ -432,7 +472,8 @@ class YunagiEngram(nn.Module):
         self.fp8 = config.fp8_weights
 
         self.heads, self.total_rows = _build_engram_heads(
-            layer_idx, config.engram_params, config.engram_heads, config.engram_dhead, config.engram_seed
+            layer_idx, config.engram_params, config.engram_heads, config.engram_dhead, config.engram_seed,
+            primes_override=config.engram_primes,
         )
         if self.fp8:
             self.register_buffer("table", torch.zeros((self.total_rows, self.d_head), dtype=torch.float8_e4m3fn))
@@ -520,6 +561,81 @@ class YunagiEngram(nn.Module):
         return h + v_tilde + F.silu(c), new_hist
 
 
+class YunagiMoE(nn.Module):
+    """DeepSeek-V3 / Yunagi MoE: sigmoid + expert_bias top-k routing, shared SwiGLU expert, routed SwiGLU or ReLU^2 experts."""
+    def __init__(self, config: YunagiConfig):
+        super().__init__()
+        self.config = config
+        d = config.hidden_size
+        e = config.num_experts
+        d_exp = config.moe_intermediate_size
+        d_sh = config.shared_intermediate_size
+        self.top_k = config.num_experts_per_tok
+        self.relu2 = config.relu2
+        self.fp8 = config.fp8_weights
+
+        self.router = nn.Linear(d, e, bias=False, dtype=torch.bfloat16)
+        self.expert_bias = nn.Parameter(torch.zeros(e, dtype=torch.float32), requires_grad=False)
+        self.sh_w13 = YunagiLinear(d, 2 * d_sh, fp8=config.fp8_weights)
+        self.sh_w2 = YunagiLinear(d_sh, d, fp8=config.fp8_weights)
+
+        up_rows = d_exp if config.relu2 else 2 * d_exp
+        w_dtype = torch.float8_e4m3fn if config.fp8_weights else torch.bfloat16
+        self.exp_up = nn.Parameter(torch.empty((e, up_rows, d), dtype=w_dtype), requires_grad=False)
+        self.exp_down = nn.Parameter(torch.empty((e, d, d_exp), dtype=w_dtype), requires_grad=False)
+        if config.fp8_weights:
+            self.exp_up_scale_inv = nn.Parameter(torch.ones(e, dtype=torch.float32), requires_grad=False)
+            self.exp_down_scale_inv = nn.Parameter(torch.ones(e, dtype=torch.float32), requires_grad=False)
+        else:
+            self.register_parameter("exp_up_scale_inv", None)
+            self.register_parameter("exp_down_scale_inv", None)
+
+    def _expert_w(self, idx: int, dtype: torch.dtype):
+        if self.fp8:
+            wu8 = self.exp_up.view(torch.uint8)[idx].view(torch.float8_e4m3fn)
+            wd8 = self.exp_down.view(torch.uint8)[idx].view(torch.float8_e4m3fn)
+            wu = wu8.to(torch.float32) * self.exp_up_scale_inv[idx]
+            wd = wd8.to(torch.float32) * self.exp_down_scale_inv[idx]
+            return wu.to(dtype), wd.to(dtype)
+        return self.exp_up[idx].to(dtype), self.exp_down[idx].to(dtype)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        bsz, seqlen, d = h.shape
+        dtype = h.dtype
+        # Shared expert (always SwiGLU)
+        sh_g, sh_u = self.sh_w13(h).chunk(2, dim=-1)
+        out = self.sh_w2(F.silu(sh_g) * sh_u)
+
+        # Router: sigmoid(logits) + expert_bias top-k, normalized unbiased sigmoid gates
+        x_flat = h.reshape(-1, d)
+        logits = F.linear(x_flat.float(), self.router.weight.float())
+        scores = torch.sigmoid(logits)
+        sel = scores + self.expert_bias.float()
+        topk_idx = torch.topk(sel, k=self.top_k, dim=-1).indices
+        topk_raw = scores.gather(-1, topk_idx)
+        topk_gates = (topk_raw / (topk_raw.sum(dim=-1, keepdim=True) + 1e-6)).to(dtype)
+
+        routed = torch.zeros_like(x_flat)
+        active_experts = topk_idx.unique().tolist()
+        for e_id in active_experts:
+            tok_mask = (topk_idx == e_id)
+            tok_pos, slot_pos = torch.where(tok_mask)
+            if tok_pos.numel() == 0:
+                continue
+            xe = x_flat[tok_pos]
+            wu, wd = self._expert_w(e_id, dtype)
+            gu = F.linear(xe, wu)
+            if self.relu2:
+                z = F.relu(gu).pow(2)
+            else:
+                gm, um = gu.chunk(2, dim=-1)
+                z = F.silu(gm) * um
+            ye = F.linear(z, wd)
+            ge = topk_gates[tok_pos, slot_pos].unsqueeze(-1)
+            routed.index_add_(0, tok_pos, ye * ge)
+        return out + routed.view(bsz, seqlen, d)
+
+
 class YunagiLayer(nn.Module):
     def __init__(self, config: YunagiConfig, layer_idx: int):
         super().__init__()
@@ -549,9 +665,15 @@ class YunagiLayer(nn.Module):
 
         self.wqkv = YunagiLinear(d, 3 * d, fp8=config.fp8_weights)
         self.wo = YunagiLinear(d, d, fp8=config.fp8_weights)
-        w13_out = config.intermediate_size if config.relu2 else 2 * config.intermediate_size
-        self.w13 = YunagiLinear(d, w13_out, fp8=config.fp8_weights)
-        self.w2 = YunagiLinear(config.intermediate_size, d, fp8=config.fp8_weights)
+        if config.num_experts > 0:
+            self.moe = YunagiMoE(config)
+            self.w13 = None
+            self.w2 = None
+        else:
+            self.moe = None
+            w13_out = config.intermediate_size if config.relu2 else 2 * config.intermediate_size
+            self.w13 = YunagiLinear(d, w13_out, fp8=config.fp8_weights)
+            self.w2 = YunagiLinear(config.intermediate_size, d, fp8=config.fp8_weights)
 
         self.engram = YunagiEngram(config, layer_idx) if (config.engram and layer_idx in config.engram_layers) else None
 
@@ -731,13 +853,16 @@ class YunagiModel(nn.Module):
             x_mid = h + layer.wo(out)
 
             h_n2 = _rmsnorm(x_mid, cfg.rms_norm_eps) if cfg.sota_arch else (_rmsnorm(x_mid, cfg.rms_norm_eps) * layer.n2.to(dtype))
-            if cfg.relu2:
-                z = F.relu(layer.w13(h_n2)).pow(2)
+            if layer.moe is not None:
+                h = x_mid + layer.moe(h_n2)
             else:
-                g_up = layer.w13(h_n2)
-                g_m, u_m = g_up.chunk(2, dim=-1)
-                z = F.silu(g_m) * u_m
-            h = x_mid + layer.w2(z)
+                if cfg.relu2:
+                    z = F.relu(layer.w13(h_n2)).pow(2)
+                else:
+                    g_up = layer.w13(h_n2)
+                    g_m, u_m = g_up.chunk(2, dim=-1)
+                    z = F.silu(g_m) * u_m
+                h = x_mid + layer.w2(z)
 
             if cfg.sota_arch and li == bo_layer:
                 x_bo = h
@@ -829,10 +954,10 @@ class YunagiForCausalLM(PreTrainedModel, GenerationMixin):
 # ============================================================================
 def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dtype: str = "bf16"):
     cfg = load_yunagi_conf(conf_path)
-    assert cfg["n_experts"] == 0, "export_hf.py currently exports dense (+ Engram) models; MoE export coming next."
     raw = load_yunagi_weights(ckpt_path)
 
     d, l, h, hd, d_ff, vocab = cfg["d"], cfg["layers"], cfg["heads"], cfg["hd"], cfg["d_ff"], cfg["vocab"]
+    n_exp, top_k, d_exp, d_sh = cfg["n_experts"], cfg["top_k"], cfg["d_exp"], cfg["d_shared"]
     is_fp8 = dtype.lower() == "fp8"
     assert dtype.lower() in ("bf16", "fp8"), f"Unsupported --dtype {dtype} (use bf16 or fp8)"
 
@@ -865,6 +990,44 @@ def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dt
         sd["model.norm_f"] = raw["norm_f"].view(d).contiguous()
 
     engram_layers_found = []
+    engram_primes_found = None
+
+    def _is_prime_local(n: int) -> bool:
+        if n < 2: return False
+        if n % 2 == 0: return n == 2
+        if n % 3 == 0: return n == 3
+        k = 5
+        while k * k <= n:
+            if n % k == 0 or n % (k + 2) == 0: return False
+            k += 6
+        return True
+
+    def _solve_engram_primes(total_rows: int, heads_per_order: int) -> list[int]:
+        """Recover exact 2:3 bigram/trigram prime bucket sizes summing to total_rows (matches engram.rs)."""
+        def _next_dp(n: int, used: set) -> int:
+            n = max(n, 101)
+            if n % 2 == 0: n += 1
+            while True:
+                if _is_prime_local(n) and n not in used: return n
+                n += 2
+
+        def _try_target(tr: int) -> list[int]:
+            bi = max((tr * 2) // (5 * heads_per_order), 1024)
+            tri = max((tr * 3) // (5 * heads_per_order), 1024)
+            used, out = set(), []
+            for want in (bi, tri):
+                for _ in range(heads_per_order):
+                    p = _next_dp(want, used)
+                    used.add(p)
+                    out.append(p)
+            return out
+
+        # Search downward from total_rows (primes only round up from target_rows)
+        for tr in range(total_rows, max(total_rows - 4000, 1), -1):
+            ps = _try_target(tr)
+            if sum(ps) == total_rows:
+                return ps
+        raise RuntimeError(f"Could not recover 2:3 Engram primes summing to {total_rows} (heads_per_order={heads_per_order})")
     for li in range(l):
         p = f"model.layers.{li}"
         if cfg["sota_arch"]:
@@ -884,15 +1047,47 @@ def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dt
 
         put_linear(f"{p}.wqkv", raw[f"l{li}.wqkv"], 3 * d, d)
         put_linear(f"{p}.wo", raw[f"l{li}.wo"], d, d)
-        w13_rows = d_ff if cfg["relu2"] else 2 * d_ff
-        put_linear(f"{p}.w13", raw[f"l{li}.w13"], w13_rows, d)
-        put_linear(f"{p}.w2", raw[f"l{li}.w2"], d, d_ff)
+        if n_exp > 0:
+            sd[f"{p}.moe.router.weight"] = raw[f"l{li}.router"].view(n_exp, d).contiguous()
+            eb = raw.get(f"l{li}.expert_bias")
+            sd[f"{p}.moe.expert_bias"] = (
+                eb.float().view(n_exp).contiguous() if eb is not None else torch.zeros(n_exp, dtype=torch.float32)
+            )
+            put_linear(f"{p}.moe.sh_w13", raw[f"l{li}.sh_w13"], 2 * d_sh, d)
+            put_linear(f"{p}.moe.sh_w2", raw[f"l{li}.sh_w2"], d, d_sh)
+
+            up_rows = d_exp if cfg["relu2"] else 2 * d_exp
+            for tag, r_dim, c_dim in (("exp_up", up_rows, d), ("exp_down", d, d_exp)):
+                wt = raw[f"l{li}.{tag}"]
+                sc = raw.get(f"l{li}.{tag}.sc")
+                if wt.dtype == torch.float8_e4m3fn and sc is not None:
+                    w3d = wt.view(n_exp, r_dim, c_dim).contiguous()
+                    s1d = sc.float().view(n_exp).contiguous()
+                    if is_fp8:
+                        sd[f"{p}.moe.{tag}"] = w3d
+                        sd[f"{p}.moe.{tag}_scale_inv"] = s1d
+                    else:
+                        sd[f"{p}.moe.{tag}"] = (w3d.float() * s1d.view(n_exp, 1, 1)).to(torch.bfloat16).contiguous()
+                else:
+                    w3d = wt.view(n_exp, r_dim, c_dim).contiguous()
+                    if is_fp8:
+                        q, s = quantize_fp8_e4m3_per_expert(w3d)
+                        sd[f"{p}.moe.{tag}"] = q
+                        sd[f"{p}.moe.{tag}_scale_inv"] = s
+                    else:
+                        sd[f"{p}.moe.{tag}"] = w3d
+        else:
+            w13_rows = d_ff if cfg["relu2"] else 2 * d_ff
+            put_linear(f"{p}.w13", raw[f"l{li}.w13"], w13_rows, d)
+            put_linear(f"{p}.w2", raw[f"l{li}.w2"], d, d_ff)
 
         if f"l{li}.eng_table" in raw:
             engram_layers_found.append(li)
             d_mem = 2 * cfg["engram_heads"] * cfg["engram_dhead"]
             tbl_1d = raw[f"l{li}.eng_table"]
             total_rows = tbl_1d.numel() // cfg["engram_dhead"]
+            if engram_primes_found is None:
+                engram_primes_found = _solve_engram_primes(total_rows, cfg["engram_heads"])
             tbl_2d = tbl_1d.view(total_rows, cfg["engram_dhead"]).contiguous()
             if is_fp8:
                 q_t, s_t = quantize_fp8_e4m3(tbl_2d)
@@ -909,6 +1104,8 @@ def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dt
     save_file(sd, sf_path, metadata={"format": "pt", "engine": "yunagi"})
 
     has_engram = len(engram_layers_found) > 0
+    has_unet = any(f"l{li}.skip_lam" in raw for li in range(l))
+    has_ogate = any(f"l{li}.o_gate" in raw for li in range(l))
     hf_cfg = {
         "architectures": ["YunagiForCausalLM"],
         "auto_map": {
@@ -922,6 +1119,10 @@ def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dt
         "num_attention_heads": h,
         "head_dim": hd,
         "intermediate_size": d_ff,
+        "num_experts": n_exp,
+        "num_experts_per_tok": top_k,
+        "moe_intermediate_size": d_exp,
+        "shared_intermediate_size": d_sh,
         "max_position_embeddings": max(cfg["seq_len"], 2048),
         "tie_word_embeddings": cfg["tied_embed"],
         "rms_norm_eps": 1e-6,
@@ -929,17 +1130,18 @@ def export_to_hf(ckpt_path: str, conf_path: str, tok_path: str, out_dir: str, dt
         "qk_norm": cfg["qk_norm"],
         "v_resid": cfg["v_resid"],
         "sota_arch": cfg["sota_arch"],
-        "use_ogate": cfg["use_ogate"],
-        "use_unet": cfg["use_unet"],
+        "use_ogate": has_ogate,
+        "use_unet": has_unet,
         "relu2": cfg["relu2"],
         "attn_scale_mult": 1.44 if cfg["sota_arch"] else 1.0,
         "logit_softcap": cfg["softcap"],
         "use_lm_bias": cfg["use_lm_bias"],
         "engram": has_engram,
         "engram_layers": engram_layers_found,
-        "engram_params": cfg["engram_params"] if has_engram else 0,
+        "engram_params": (sum(engram_primes_found) * cfg["engram_dhead"] * len(engram_layers_found)) if has_engram else 0,
         "engram_heads": cfg["engram_heads"],
         "engram_dhead": cfg["engram_dhead"],
+        "engram_primes": engram_primes_found if has_engram else [],
         "engram_seed": cfg["seed"],
         "engram_conv_kernel": 4,
         "engram_conv_dilation": 3,
