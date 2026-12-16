@@ -14,15 +14,18 @@ Yunagi is a standalone **Rust + CUDA (`sm_80`–`sm_120`)** pretraining engine w
 
 ![Matched 40.0M-Token FineWeb-Edu Convergence and Peak VRAM](docs/bench_40m_engram.svg)
 
-| Engine | Total Params (2D) | 2D Static B/p | Static / Peak VRAM | Train Tok/s | 40M Val PPL | To `50.54` PPL | To `87.82` PPL |
+| Engine | Total Params (2D) | 2D Static B/p | Static / Peak VRAM (`mb=16`) | Train Tok/s | 40M Val PPL | To `50.54` PPL | To `87.82` PPL |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| PyTorch Fused AdamW (BF16 ref) | 135M (85M) | 16.00 | 1.54 / 6.75 GiB | 135.6k | 87.82 | — | 295.1s · 40.0M |
-| [`karpathy/nanochat`](https://github.com/karpathy/nanochat) `d12` (FP8 + VE) | 286M (85M) | 12.00 | 2.64 / 10.47 GiB | 204.2k* | 50.54 | 195.9s* · 40.0M | 80.3s* · 16.6M |
-| **Yunagi SOTA v4 (FP8, zero VE)** | **135M (85M)** | **3.02** | **0.71 / ~1.65 GiB** | **186.4k** | **49.41** | **200.1s · 37.2M** | **79.9s · 14.9M** |
-| **Yunagi SOTA v4 + 64M DRAM Engram** | **200M (85M)** | **3.02** | **0.72 / ~1.73 GiB** *(+0.26 GiB DRAM)* | **181.7k** | **48.68** | **197.0s · 35.8M** | **79.5s · 14.8M** |
+| PyTorch Fused AdamW (BF16 ref) | 135M (85M) | 16.00 | 1.54 / 6.75† GiB | 135.6k | 87.82 | — | 295.1s · 40.0M |
+| [`karpathy/nanochat`](https://github.com/karpathy/nanochat) `d12` (FP8 + VE, `mb=16`) | 286M (85M) | 12.00 | 2.64 / 10.2 GiB | 189.9k* | 50.53 | 210.5s* · 40.0M | 86.5s* · 16.6M |
+| [`karpathy/nanochat`](https://github.com/karpathy/nanochat) `d12` (FP8 + VE, `mb=32`) | 286M (85M) | 12.00 | 2.64 / 10.47† GiB | 204.2k* | 50.54 | 195.9s* · 40.0M | 80.3s* · 16.6M |
+| **Yunagi SOTA v4 (FP8, zero VE)** | **135M (85M)** | **3.02** | **0.71 / 4.6 GiB** | **186.4k** | **49.41** | **200.1s · 37.2M** | **79.9s · 14.9M** |
+| **Yunagi SOTA v4 + 64M DRAM Engram** | **200M (85M)** | **3.02** | **0.72 / 4.6 GiB** *(+0.26 GiB DRAM)* | **181.7k** | **48.68** | **197.0s · 35.8M** | **79.5s · 14.8M** |
 
 **Accounting notes:**
-- `*nanochat` train times and `204.2k tok/s` exclude its `14.3s` `torch.compile` startup (`190.3k tok/s` wall; `210.2s` wall to `50.54`; `94.6s` wall to `87.82`). Yunagi has zero compile wait (`182.9k` wall incl. 15 evals; `203.7s` wall to `50.54`; `81.4s` wall to `87.82`).
+- **Peak VRAM** is the `nvidia-smi` increase over idle (CUDA context, scratch, and PyTorch cache included) at `mb=16 × 4`: Yunagi `4.6 GiB` vs `nanochat` `10.2 GiB` (**`~2.2×` less**). `†` = `torch.cuda.max_memory_allocated()` only, which understates real usage; by that measure `nanochat` is `6.58 GiB` at `mb=16`. Activations dominate at this model size, so Yunagi's peak grows with micro-batch: `7.1 GiB` at `mb=32`, `12.6 GiB` at `mb=64`.
+- `nanochat` ran with its official LR scaling, one seed, and no LR sweep; Yunagi's LR was tuned on this benchmark. Reproduce with [scripts/bench_nanochat.py](scripts/bench_nanochat.py).
+- `*nanochat` train times and tok/s exclude `torch.compile`. For the `mb=32` run, `204.2k tok/s` excludes its `14.3s` `torch.compile` startup (`190.3k tok/s` wall; `210.2s` wall to `50.54`; `94.6s` wall to `87.82`). Yunagi has zero compile wait (`182.9k` wall incl. 15 evals; `203.7s` wall to `50.54`; `81.4s` wall to `87.82`).
 - Running Yunagi with `--no-ogate --no-unet` (SOTA v3) reaches `200.9k tok/s`, `49.91` final PPL, and hits `50.54` in `190.8s` train (`38.3M` tokens).
 - `nanochat d12` carries `151M` lookup Value Embedding parameters (`286M` total); Yunagi carries zero Value Embeddings (`135M` total). `40M` tokens (`~0.3 tok/param`) verifies early-to-mid convergence — longer-horizon (`200M+` tokens) scaling against `nanochat`'s Value Embeddings is not yet tested.
 
@@ -316,7 +319,7 @@ Yunagi stands directly on open research and code from the community — with spe
 - `install.sh` / `install.ps1` — Linux/WSL and Windows installers
 - `docs/showcase.html` — Interactive offline benchmark & VRAM report
 - `logs/` — Verified `.jsonl` benchmark logs referenced in this README
-- `scripts/` — Optional helpers (`prep_fineweb.py`, `prep_sft.py`, `chat_engram.py`, `export_hf.py`)
+- `scripts/` — Optional helpers (`prep_fineweb.py`, `prep_sft.py`, `chat_engram.py`, `export_hf.py`, `bench_nanochat.py`)
 
 ## License
 

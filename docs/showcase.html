@@ -374,8 +374,8 @@
       <div class="legend">
         <span><i class="swatch" style="background:var(--read)"></i>Yunagi Looped Core + MTP &middot; 135M infer (0.73 GiB static &rarr; 48.27)</span>
         <span><i class="swatch" style="background:var(--load)"></i>Yunagi SOTA v4 + 64M DRAM Engram &middot; 136M active (0.72 GiB static &rarr; 48.68)</span>
-        <span><i class="swatch" style="background:var(--warm)"></i>karpathy/nanochat d12 &middot; FP8 + 151M VE, 286M (2.64 / 10.47 GiB &rarr; 50.54)</span>
-        <span><i class="swatch dashed"></i>PyTorch AdamW &middot; BF16 ref, 135M (1.54 / 6.75 GiB &rarr; 87.82)</span>
+        <span><i class="swatch" style="background:var(--warm)"></i>karpathy/nanochat d12 &middot; FP8 + 151M VE, 286M (2.64 GiB static, mb=32 &rarr; 50.54)</span>
+        <span><i class="swatch dashed"></i>PyTorch AdamW &middot; BF16 ref, 135M (1.54 GiB static &rarr; 87.82)</span>
       </div>
       <svg id="convChart" viewBox="0 0 880 350"></svg>
       <p class="caption" id="convCaption">
@@ -398,7 +398,7 @@
           <th>Engine / Configuration</th>
           <th class="num">Total (Active)</th>
           <th class="num">2D B/p</th>
-          <th class="num">Static / Peak VRAM</th>
+          <th class="num">Static / Peak VRAM (mb=16)</th>
           <th class="num">Tok/s</th>
           <th class="num">40M PPL</th>
           <th class="num">To 50.54 PPL</th>
@@ -410,17 +410,27 @@
           <td>PyTorch Fused AdamW <span class="subtext">BF16 reference</span></td>
           <td class="num">135M (135M)</td>
           <td class="num">16.00</td>
-          <td class="num">1.54 / 6.75 GiB</td>
+          <td class="num">1.54 / 6.75&dagger; GiB</td>
           <td class="num">135.6k</td>
           <td class="num">87.82</td>
           <td class="num subtext">&mdash;</td>
           <td class="num">295.1s &middot; 40.0M</td>
         </tr>
         <tr>
-          <td>karpathy/nanochat d12 <span class="subtext">FP8 + 151M VE</span></td>
+          <td>karpathy/nanochat d12 <span class="subtext">FP8 + 151M VE, mb=16</span></td>
           <td class="num">286M (135M)</td>
           <td class="num">12.00</td>
-          <td class="num">2.64 / 10.47 GiB</td>
+          <td class="num">2.64 / 10.2 GiB</td>
+          <td class="num">189.9k*</td>
+          <td class="num em-warm">50.53</td>
+          <td class="num">210.5s* &middot; 40.0M</td>
+          <td class="num">86.5s* &middot; 16.6M</td>
+        </tr>
+        <tr>
+          <td>karpathy/nanochat d12 <span class="subtext">FP8 + 151M VE, mb=32</span></td>
+          <td class="num">286M (135M)</td>
+          <td class="num">12.00</td>
+          <td class="num">2.64 / 10.47&dagger; GiB</td>
           <td class="num">204.2k*</td>
           <td class="num em-warm">50.54</td>
           <td class="num">195.9s* &middot; 40.0M</td>
@@ -430,7 +440,7 @@
           <td>Yunagi SOTA v4 <span class="subtext">FP8, zero VE</span></td>
           <td class="num em-ink">135M (135M)</td>
           <td class="num em-load">3.02</td>
-          <td class="num em-load">0.71 / ~1.65 GiB</td>
+          <td class="num em-load">0.71 / 4.6 GiB</td>
           <td class="num em-ink">186.4k</td>
           <td class="num em-ink">49.41</td>
           <td class="num">200.1s &middot; 37.2M</td>
@@ -440,7 +450,7 @@
           <td>Yunagi SOTA v4 + 64M Engram <span class="subtext">optional --engram</span></td>
           <td class="num em-ink">200M (136M)</td>
           <td class="num em-load">3.02</td>
-          <td class="num em-load">0.72 / ~1.73 GiB <span class="subtext">(+0.26G RAM)</span></td>
+          <td class="num em-load">0.72 / 4.6 GiB <span class="subtext">(+0.26G RAM)</span></td>
           <td class="num em-load">181.7k</td>
           <td class="num em-load">48.68</td>
           <td class="num em-load">197.0s &middot; 35.8M</td>
@@ -459,7 +469,7 @@
       </tbody>
     </table>
     <p class="caption">
-      *nanochat train throughput (204.2k tok/s) excludes its 14.3s torch.compile startup (190.3k tok/s wall; 210.2s wall to 50.54). Yunagi SOTA v4 + 64M DRAM Engram reaches 50.54 in 200.6s wall (including evals) and 50.00 PPL in 202.7s train &mdash; the fastest Time-to-PPL &le; 50 across all tested configs.
+      Peak VRAM is the nvidia-smi increase over idle at mb=16 &times; 4: Yunagi 4.6 GiB vs nanochat 10.2 GiB (~2.2&times; less). &dagger; = torch.cuda.max_memory_allocated() only, which understates real usage (nanochat: 6.58 GiB at mb=16). *nanochat train figures exclude torch.compile; for mb=32, 204.2k tok/s excludes its 14.3s torch.compile startup (190.3k tok/s wall; 210.2s wall to 50.54). Yunagi SOTA v4 + 64M DRAM Engram reaches 50.54 in 200.6s wall (including evals) and 50.00 PPL in 202.7s train &mdash; the fastest Time-to-PPL &le; 50 across all tested configs.
     </p>
   </section>
 
